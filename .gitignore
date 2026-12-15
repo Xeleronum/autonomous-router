@@ -1,0 +1,13 @@
+node_modules/
+*.tsbuildinfo
+.zcode/
+
+# Local architecture review and its figures — kept out of the public repository
+opencode-autonomous-router-review.md
+images/
+
+# OpenCode keeps its local state here; the plugin itself is part of the repository
+.opencode/*
+!.opencode/plugins/
+.opencode/plugins/*
+!.opencode/plugins/autonomous-router/

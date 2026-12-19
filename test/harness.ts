@@ -33,7 +33,7 @@ export interface SessionSpec {
 
 export interface GenerateCall {
   prompt: string;
-  model: { providerID: string; id: string } | undefined;
+  model: { providerID: string; id: string; variant?: string } | undefined;
   aborted: boolean;
 }
 
@@ -60,7 +60,7 @@ interface HarnessConfig {
   skills?: ReadonlyArray<{ id: string; description?: string }>;
   options?: Record<string, unknown>;
   directory?: string;
-  generate?: (input: { prompt: string; model?: { providerID: string; id: string } }, options?: { signal?: AbortSignal }) => Promise<string>;
+  generate?: (input: { prompt: string; model?: { providerID: string; id: string; variant?: string } }, options?: { signal?: AbortSignal }) => Promise<string>;
 }
 
 /** What an rpc handler of the plugin answers: always a text, sometimes the picker's or menu's extras. */
@@ -278,7 +278,7 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
         experimental: {
           generate: {
             text: async (
-              input: { prompt: string; model?: { providerID: string; id: string } },
+              input: { prompt: string; model?: { providerID: string; id: string; variant?: string } },
               options?: { signal?: AbortSignal },
             ) => {
               const call: GenerateCall = { prompt: input.prompt, model: input.model, aborted: false };

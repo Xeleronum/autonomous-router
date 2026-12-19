@@ -26,6 +26,7 @@ import {
   sanitizeIdList,
   sanitizeNote,
   snapToCapable,
+  snapToUsable,
   split,
   stepPosition,
   withOverride,
@@ -147,6 +148,24 @@ test("stepPosition: effort first, the neighbor only past the edge", () => {
   assert.equal(stepPosition(ladder, at(last, "high"), "up", 0).moved?.index, last);
 });
 
+test("stepPosition preserves an exact variant across models when possible", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "one", input: 1, output: 2, variants: ["low", "high", "max"] }),
+      model({ id: "two", input: 2, output: 4, variants: ["low", "high", "max"] }),
+      model({ id: "three", input: 3, output: 6, variants: ["low", "high"] }),
+    ],
+    noConfig,
+  ).ladder;
+  const top = (index: number) => positionOf(ladder, index, "high", "max");
+  const same = stepPosition(ladder, top(0), "up", 0).moved;
+  assert.equal(same?.index, 1);
+  assert.equal(same?.rung?.id, "max", "max stays max when the neighbor has it");
+  const fallback = stepPosition(ladder, top(1), "up", 0).moved;
+  assert.equal(fallback?.index, 2);
+  assert.equal(fallback?.rung?.id, "high", "otherwise the nearest existing rung decides");
+});
+
 test("stepPosition skips a neighbor whose window is too narrow", () => {
   const catalog = buildCatalog(paid, noConfig);
   const ladder = catalog.ladder;
@@ -233,6 +252,25 @@ test("covers and snapToCapable: media is a hard gate with an unknown pass", () =
   assert.equal(snapToCapable(ladder, 2, new Set()), 2, "no needs — no snap");
 });
 
+test("snapToUsable combines cooling, media and context, with a directed repair fallback", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "cheap", input: 1, output: 2 }),
+      model({ id: "see", input: 2, output: 4, inputs: ["text", "image"] }),
+      model({ id: "narrow-see", input: 3, output: 6, inputs: ["text", "image"], context: 8_000 }),
+      model({ id: "top", input: 4, output: 8 }),
+    ],
+    noConfig,
+  ).ladder;
+  const image = new Set(["image"]);
+  assert.equal(snapToUsable(ladder, 0, image), 1, "the first capable model above wins");
+  assert.equal(snapToUsable(ladder, 0, image, new Set(["test/see"])), 2, "the cooling capable model is skipped");
+  assert.equal(snapToUsable(ladder, 0, image, new Set(["test/see"]), 10_000), undefined, "the remaining image model is too narrow");
+  assert.equal(snapToUsable(ladder, 2, new Set(), new Set(["test/narrow-see"]), 0, "down"), 1, "repair walks below first");
+  assert.equal(snapToUsable(ladder, 2, new Set(), new Set(["test/narrow-see"]), 0, "up"), 3, "the dispatcher's snap walks above first");
+  assert.equal(snapToUsable(ladder, 0, new Set(), new Set(ladder.map((item) => item.key))), undefined, "all cooling is not a route");
+});
+
 test("stepPosition and fallbackIndex step past models the media does not fit", () => {
   const ladder = buildCatalog(mediaPaid, noConfig).ladder;
   const visionIndex = ladder.findIndex((item) => item.id === "vision");
@@ -288,15 +326,31 @@ test("isRateLimit and coolMs read the provider's refusal", () => {
 });
 
 test("parseDecision accepts only a place on the ladder and a level", () => {
-  assert.deepEqual(parseDecision('sure! {"model":2,"level":"high"} thanks', 5), { model: 2, level: "high" });
-  assert.deepEqual(parseDecision('{"model":0,"level":"low"}', 1), { model: 0, level: "low" });
-  assert.equal(parseDecision('{"model":5,"level":"high"}', 5), undefined, "the place must exist");
-  assert.equal(parseDecision('{"model":1.5,"level":"high"}', 5), undefined);
-  assert.equal(parseDecision('{"model":-1,"level":"high"}', 5), undefined);
-  assert.equal(parseDecision('{"tier":"deep","level":"high"}', 5), undefined, "the old three-word shape is gone");
-  assert.equal(parseDecision('{"model":2}', 5), undefined);
-  assert.equal(parseDecision("no json here", 5), undefined);
-  assert.equal(parseDecision('{"model":2,"level":"high"', 5), undefined);
+  const ladder = buildCatalog(paid, noConfig).ladder;
+  assert.deepEqual(parseDecision('sure! {"model":2,"level":"high"} thanks', ladder), { model: 2, level: "high" });
+  assert.deepEqual(parseDecision('{"model":0,"level":"low"}', ladder), { model: 0, level: "low" });
+  assert.equal(parseDecision('{"model":5,"level":"high"}', ladder), undefined, "the place must exist");
+  assert.equal(parseDecision('{"model":1.5,"level":"high"}', ladder), undefined);
+  assert.equal(parseDecision('{"model":-1,"level":"high"}', ladder), undefined);
+  assert.equal(parseDecision('{"tier":"deep","level":"high"}', ladder), undefined, "the old three-word shape is gone");
+  assert.equal(parseDecision('{"model":2}', ladder), undefined);
+  assert.equal(parseDecision("no json here", ladder), undefined);
+  assert.equal(parseDecision('{"model":2,"level":"high"', ladder), undefined);
+});
+
+test("parseDecision validates an exact variant against the chosen model", () => {
+  const ladder = buildCatalog(paid, noConfig).ladder;
+  const midIndex = ladder.findIndex((item) => item.id === "mid");
+  const tinyIndex = ladder.findIndex((item) => item.id === "tiny");
+  assert.deepEqual(parseDecision(`{"model":${midIndex},"level":"high","variant":"max"}`, ladder), { model: midIndex, level: "high", variant: "max" });
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":"medium"}`, ladder), undefined, "an absent medium is not repaired");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"medium","variant":"max"}`, ladder), undefined, "the variant and Level must agree");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":"ultra"}`, ladder), undefined, "an unknown id is off-schema");
+  assert.equal(parseDecision(`{"model":${tinyIndex},"level":"high","variant":"max"}`, ladder), undefined, "another model's variant is off-schema");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":3}`, ladder), undefined);
+  assert.equal(positionOf(ladder, midIndex, "high").rung?.id, "high", "Level-only high stays below max");
+  assert.equal(positionOf(ladder, midIndex, "high", "max").rung?.id, "max");
+  assert.equal(positionOf(ladder, tinyIndex, "high", "max").rung?.id, "high", "a selector snap to another model uses its nearest rung");
 });
 
 test("parseRanking and isPermutation take a permutation and nothing else", () => {
@@ -360,6 +414,7 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
   const { options, problems } = normalizeOptions({
     tiers: { fast: "test/tiny", balanced: "test/mid", deep: "test/big" },
     dispatcher: "test/mid",
+    dispatcherLevel: "low",
     cooldownMs: -5,
     maxSwitchesPerTurn: 99,
     escalate: false,
@@ -368,6 +423,7 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
   });
   assert.deepEqual(options.tiers, { fast: "test/tiny", balanced: "test/mid", deep: "test/big" });
   assert.equal(options.dispatcher, "test/mid");
+  assert.equal(options.dispatcherLevel, "low");
   assert.equal(options.observe, true);
   assert.equal(options.cooldownMs, 120_000);
   assert.equal(options.maxSwitchesPerTurn, 2);
@@ -379,7 +435,11 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
   ].sort());
   const empty = normalizeOptions({});
   assert.equal(empty.options.dispatcher, "cheapest");
+  assert.equal(empty.options.dispatcherLevel, "high");
   assert.deepEqual(empty.problems, []);
+  const badLevel = normalizeOptions({ dispatcherLevel: "max" });
+  assert.equal(badLevel.options.dispatcherLevel, "high");
+  assert.deepEqual(badLevel.problems, ['dispatcherLevel: expected "low", "medium" or "high"']);
 });
 
 test("normalizeOptions reads the ladder, the pool, the notes and the fallback switch", () => {

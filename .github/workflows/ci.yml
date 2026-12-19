@@ -17,3 +17,60 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  compatibility:
+    name: OpenCode ${{ matrix.opencode }} compatibility
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - opencode: 2.4.3
+            opentui: 0.9.9
+          - opencode: 2.4.6
+            opentui: 0.9.13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Compile the plugin against OpenCode ${{ matrix.opencode }}
+        shell: bash
+        env:
+          OPENCODE_VERSION: ${{ matrix.opencode }}
+          OPENTUI_VERSION: ${{ matrix.opentui }}
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -p "$scratch/plugin"
+          cp "$GITHUB_WORKSPACE"/.opencode/plugins/autonomous-router/*.ts "$scratch/plugin/"
+          printf '%s\n' '{"private":true,"type":"module"}' > "$scratch/package.json"
+          cd "$scratch"
+          npm install --no-save --no-package-lock --no-audit --no-fund --ignore-scripts \
+            "@opencode/plugin@${OPENCODE_VERSION}" \
+            "@opencode/theme@${OPENCODE_VERSION}" \
+            "@opentui/core@${OPENTUI_VERSION}" \
+            "@opentui/solid@${OPENTUI_VERSION}" \
+            effect@4.1.0 \
+            solid-js@1.9.17 \
+            typescript@7 \
+            @types/node@24
+          cat > tsconfig.json <<'JSON'
+          {
+            "compilerOptions": {
+              "target": "ES2023",
+              "lib": ["ES2023"],
+              "module": "ESNext",
+              "moduleResolution": "Bundler",
+              "types": ["node"],
+              "strict": true,
+              "skipLibCheck": true,
+              "noEmit": true,
+              "isolatedModules": true,
+              "allowImportingTsExtensions": true
+            },
+            "include": ["plugin/**/*.ts"]
+          }
+          JSON
+          ./node_modules/.bin/tsc --noEmit --project tsconfig.json

@@ -11,6 +11,25 @@ import { createSignal } from "solid-js";
 import { ROUTER_RPC } from "./bridge.ts";
 import type { BoxRenderable, RGBA } from "@opentui/core";
 
+type RouterCommand =
+  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "dispatcher" }
+  | { action: "setDispatcher"; ref: string };
+
+/** Parse slash-command arguments without changing the case of a model reference. */
+export function parseRouterCommand(input: string | undefined): RouterCommand {
+  const arg = (input ?? "").trim();
+  const command = arg.toLowerCase().replace(/\s+/g, " ");
+  if (command === "models") return { action: "models" };
+  if (command === "models reset") return { action: "modelsReset" };
+  if (command === "status") return { action: "status" };
+  if (command === "pause") return { action: "pause" };
+  if (command === "resume") return { action: "resume" };
+  if (command === "dispatcher") return { action: "dispatcher" };
+  const dispatcher = /^dispatcher\s+(.+)$/i.exec(arg);
+  if (dispatcher) return { action: "setDispatcher", ref: dispatcher[1].trim() };
+  return { action: "menu" };
+}
+
 export default Plugin.define({
   id: "autonomous-router",
   async setup(ctx) {
@@ -22,7 +41,9 @@ export default Plugin.define({
     // are cached; a fresh value re-claims the slot it belongs to.
     const lines = new Map<string, string>();
     const fetching = new Set<string>();
+    const pending = new Set<string>();
     const lastAttempt = new Map<string, number>();
+    let disposed = false;
     let disposeHome: (() => void) | undefined;
     let disposePrompt: (() => void) | undefined;
 
@@ -43,24 +64,34 @@ export default Plugin.define({
     };
 
     const refreshLine = (sessionID: string | undefined, force = false): void => {
+      if (disposed) return;
       const key = sessionID ?? "";
       const now = Date.now();
       // The render path asks often; one attempt per second per key is enough for it. Events force.
       if (!force && now - (lastAttempt.get(key) ?? 0) < 1000) return;
-      if (fetching.has(key)) return;
+      if (fetching.has(key)) {
+        // A forced change must not disappear behind the request already in flight. Coalesce any number
+        // of changes into one fresh read after it finishes.
+        if (force) pending.add(key);
+        return;
+      }
       fetching.add(key);
       lastAttempt.set(key, now);
       void router
         .line(sessionID ? { sessionID } : {}, rpcOptions)
         .then(({ text }) => {
-          if (lines.get(key) === text) return;
+          if (disposed || lines.get(key) === text) return;
           lines.set(key, text);
           if (key === "") reclaimHome();
           else reclaimPrompt();
         })
         // The server part may be absent or still starting: the stale line stays until the next nudge.
         .catch(() => undefined)
-        .finally(() => fetching.delete(key));
+        .finally(() => {
+          fetching.delete(key);
+          if (disposed || !pending.delete(key)) return;
+          refreshLine(key === "" ? undefined : key, true);
+        });
     };
 
     // Every change the server part publishes: the lines refresh, and the kinds a human should see
@@ -120,6 +151,7 @@ export default Plugin.define({
         placeholder: "What to do with the steering",
         options: [
           { title: "Models", value: "models", description: "switch them on and off, reorder the priority" },
+          { title: "Status", value: "status", description: "show the router's current state" },
           { title: paused ? "Resume steering" : "Pause steering", value: paused ? "resume" : "pause" },
           { title: "Choose the dispatcher", value: "dispatcher", description: "the model that evaluates the task and ranks the ladder" },
         ],
@@ -164,10 +196,15 @@ export default Plugin.define({
     const manageModels = async (): Promise<void> => {
       type Row = { ref: string; name: string; provider: string; price: string; context: number; efforts: readonly string[]; cooling?: number; note?: string };
       const [view, setView] = createSignal<{ active: readonly Row[]; inactive: readonly Row[] }>({ active: [], inactive: [] });
+      const [loadState, setLoadState] = createSignal<"loading" | "ready" | "error">("loading");
       const [cursor, setCursor] = createSignal<string>();
       const shown = (): Row[] => [...view().active].reverse().concat([...view().inactive].reverse());
-      const current = (): Row | undefined => shown().find((row) => row.ref === cursor()) ?? shown()[0];
+      const current = (): Row | undefined => {
+        if (loadState() !== "ready") return undefined;
+        return shown().find((row) => row.ref === cursor()) ?? shown()[0];
+      };
       const step = (delta: number): void => {
+        if (loadState() !== "ready") return;
         const rows = shown();
         if (rows.length === 0) return;
         // Without a cursor yet the first row is the one under the eye: a step starts from there.
@@ -175,12 +212,20 @@ export default Plugin.define({
         setCursor(rows[(at + delta + rows.length) % rows.length].ref);
       };
       const refresh = async (): Promise<void> => {
-        const fresh = await router.models({}, rpcOptions);
-        setView({ active: fresh.active, inactive: fresh.inactive });
-      };
-      const act = async (call: () => Promise<unknown>): Promise<void> => {
         try {
-          await call();
+          const fresh = await router.models({}, rpcOptions);
+          setView({ active: fresh.active, inactive: fresh.inactive });
+          setLoadState("ready");
+        } catch (error) {
+          setLoadState("error");
+          throw error;
+        }
+      };
+      const act = async (call: () => Promise<{ text: string }>): Promise<void> => {
+        try {
+          const reply = await call();
+          // A resolved RPC always has something to report, including a move stopped at an end.
+          ctx.ui.toast.show({ message: reply.text });
           await refresh();
         } catch {
           fail("models");
@@ -197,6 +242,8 @@ export default Plugin.define({
         if (what === "up") return step(-1);
         const row = current();
         if (!row) return;
+        // `current` falls back to the visible first row; make that row the real cursor before it moves.
+        setCursor(row.ref);
         if (what === "toggle") void act(() => router.modelToggle({ ref: row.ref }, rpcOptions));
         // The display is the ladder turned upside down, so its ends keep their names; a switched-off model has
         // no place to move to.
@@ -256,6 +303,17 @@ export default Plugin.define({
           `${row.ref} · context ${row.context >= 1_000_000 ? `${Math.round(row.context / 100_000) / 10}M` : `${Math.round(row.context / 1000)}K`} · ${
             row.efforts.length > 0 ? `effort ${row.efforts.join("/")}` : "fixed effort"
           } · ${row.price}${row.cooling ? ` · cooling ${row.cooling} min` : ""}`;
+        const state = loadState();
+        const content =
+          state === "ready"
+            ? jsx("box", { style: { flexDirection: "row", gap: 2, height: rows + 2 }, children: [column("active"), column("inactive")] })
+            : jsx("box", {
+                style: { flexDirection: "column", height: rows + 2 },
+                children: [
+                  text(state === "loading" ? "Loading models…" : "Could not load models.", { fg: muted }),
+                  text(state === "loading" ? "The router is reading its catalog." : "Close and reopen the manager to retry.", { fg: muted }),
+                ],
+              });
         return jsx("box", {
           // Focusable and focused: that is what lets return reach the layer under the dialog.
           ref: (el: BoxRenderable) => {
@@ -277,7 +335,7 @@ export default Plugin.define({
             }),
             text("The strongest at the top; the router starts at the cheap end.", { fg: muted }),
             text(" "),
-            jsx("box", { style: { flexDirection: "row", gap: 2, height: rows + 2 }, children: [column("active"), column("inactive")] }),
+            content,
             text(" "),
             text(here ? facts(here) : "", { fg: muted }),
             // The user's own note on the model, when there is one: the catalog carries no descriptions, and
@@ -322,21 +380,20 @@ export default Plugin.define({
         {
           id: "router",
           title: "Router: open the menu",
-          description: "Models, pause or resume the steering, choose the dispatcher.",
+          description: "Models, status, pause or resume the steering, choose the dispatcher.",
           group: "Router",
           palette: true,
           bind: false,
           slash: { name: "router", arguments: true },
           run: (input) => {
             // The menu is the main path; the typed arguments stay for the hands-on habit.
-            const arg = (input ?? "").trim().toLowerCase();
-            if (arg === "models") return manageModels();
-            if (arg === "models reset") return resetModels();
-            if (arg === "status") return showStatus();
-            if (arg === "pause") return toggle("pause");
-            if (arg === "resume") return toggle("resume");
-            if (arg === "dispatcher") return chooseDispatcher();
-            if (arg.startsWith("dispatcher ")) return applyDispatcher(arg.slice("dispatcher ".length).trim());
+            const command = parseRouterCommand(input);
+            if (command.action === "models") return manageModels();
+            if (command.action === "modelsReset") return resetModels();
+            if (command.action === "status") return showStatus();
+            if (command.action === "pause" || command.action === "resume") return toggle(command.action);
+            if (command.action === "dispatcher") return chooseDispatcher();
+            if (command.action === "setDispatcher") return applyDispatcher(command.ref);
             return showMenu();
           },
         },
@@ -354,6 +411,8 @@ export default Plugin.define({
     }, 2000);
 
     return async () => {
+      disposed = true;
+      pending.clear();
       clearInterval(retry);
       offChanged();
       disposeHome?.();

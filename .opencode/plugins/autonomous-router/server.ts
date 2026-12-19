@@ -26,7 +26,7 @@ type Tier = "fast" | "balanced" | "deep";
 type Direction = "up" | "down";
 type Outcome = "succeeded" | "failed" | "interrupted";
 type Source = "memory" | "default" | "dispatcher";
-type Decision = { model: number; level: Level };
+type Decision = { model: number; level: Level; variant?: string };
 type ModelInfo = Awaited<ReturnType<Plugin.Context["model"]["list"]>>["data"][number];
 type SessionInfo = Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
 
@@ -42,6 +42,7 @@ interface Options {
   pool: string[]; // "providerID/modelID" list: the only models allowed, order left to the ranking
   notes: Record<string, string>; // one line per model, the user's hint for the ranking and the dispatcher
   dispatcher: string; // "cheapest" | "free" | "providerID/modelID"
+  dispatcherLevel: Level; // the explicit effort of the auxiliary dispatcher calls, resolved on its model
   llmDispatcher: boolean;
   dispatcherTimeoutMs: number;
   maxSwitchesPerTurn: number;
@@ -145,6 +146,8 @@ interface MoveResult {
   atLimit: boolean;
 }
 
+type ApplyResult = { ok: true; applied: string } | { ok: false; reason: "paused" | "manual" | "gone" };
+
 interface PromptInput {
   sessionID: string;
   prompt: {
@@ -184,6 +187,7 @@ const DEFAULTS: Options = {
   pool: [],
   notes: {},
   dispatcher: "cheapest",
+  dispatcherLevel: "high",
   llmDispatcher: true,
   dispatcherTimeoutMs: 60_000,
   maxSwitchesPerTurn: 2,
@@ -369,8 +373,12 @@ function nearestRung(entry: Entry, wanted: Level): Rung | undefined {
   );
 }
 
-function positionOf(ladder: readonly Entry[], index: number, level: Level): Position {
-  const rung = nearestRung(ladder[index], level);
+function positionOf(ladder: readonly Entry[], index: number, level: Level, variant?: string): Position {
+  const entry = ladder[index];
+  // An exact id was validated against the dispatcher's original pick. A media/cooling/window snap may have
+  // changed the model since; only then is the nearest rung of the final model the safe fallback.
+  const exact = variant === undefined ? undefined : entry.rungs.find((rung) => rung.id === variant && rung.level === level);
+  const rung = exact ?? nearestRung(entry, level);
   return { index, rung, level: rung?.level ?? level };
 }
 
@@ -406,7 +414,9 @@ function stepPosition(ladder: readonly Entry[], current: Position, direction: Di
       mediaBlocked = true;
       continue;
     }
-    const rung = nearestRung(entry, current.level);
+    // Keep an exact id across a model hop when possible (max -> max), else map its abstract level.
+    const currentVariant = current.rung?.id;
+    const rung = (currentVariant === undefined ? undefined : entry.rungs.find((rung) => rung.id === currentVariant)) ?? nearestRung(entry, current.level);
     return { moved: { index, rung, level: rung?.level ?? current.level } };
   }
   return { moved: undefined, reason: tooNarrow ? "context" : mediaBlocked ? "media" : blockedOnly ? "cooling" : "limit" };
@@ -462,6 +472,12 @@ function normalizeOptions(raw: Record<string, unknown>): { options: Options; pro
         else bad('"cheapest", "free" or "providerID/modelID"');
         break;
       }
+      case "dispatcherLevel": {
+        const found = LEVELS.find((level) => level === value);
+        if (found) options.dispatcherLevel = found;
+        else bad('"low", "medium" or "high"');
+        break;
+      }
       case "llmDispatcher":
       case "tool":
       case "control":
@@ -507,14 +523,18 @@ function parseJson(text: string): unknown {
   }
 }
 
-// The dispatcher's answer: a place on the ladder and an effort. The place must be one of the ladder's
-// indices, so the caller passes its length.
-function parseDecision(text: string, ladderLength: number): Decision | undefined {
+// The dispatcher's answer: a place on the ladder and an effort. The optional exact variant must already
+// exist on that model and agree with its Level; an invented id is off-schema, never repaired into a request.
+function parseDecision(text: string, ladder: readonly Entry[]): Decision | undefined {
   const value = parseJson(text);
   if (!isRecord(value)) return undefined;
   const level = LEVELS.find((item) => item === value.level);
-  const place = typeof value.model === "number" && Number.isInteger(value.model) && value.model >= 0 && value.model < ladderLength ? value.model : undefined;
-  return level !== undefined && place !== undefined ? { model: place, level } : undefined;
+  const place = typeof value.model === "number" && Number.isInteger(value.model) && value.model >= 0 && value.model < ladder.length ? value.model : undefined;
+  if (level === undefined || place === undefined) return undefined;
+  if (value.variant === undefined) return { model: place, level };
+  if (typeof value.variant !== "string") return undefined;
+  const rung = ladder[place].rungs.find((item) => item.id === value.variant);
+  return rung !== undefined && LEVEL_OF_VARIANT[value.variant] === level && rung.level === level ? { model: place, level, variant: value.variant } : undefined;
 }
 
 // The neutral default stands when the dispatcher is off, unavailable or answers off-schema: the lowest
@@ -646,13 +666,36 @@ function covers(entry: Entry, needs: ReadonlySet<string>): boolean {
   return [...needs].every((kind) => entry.inputs.includes(kind));
 }
 
-// The chosen place must be able to read what the session carries: slide up to the first model that covers
-// the media, then down. Nothing covers — the choice stands, and the caller logs it.
+// A model is usable when it is not cooling, its window can hold the session, and it can read its media.
+// An empty capability list stays unknown, not a refusal; `covers` owns that rule.
+function canUse(entry: Entry, contextTokens: number, blocked: ReadonlySet<string>, needs: ReadonlySet<string>): boolean {
+  return !blocked.has(entry.key) && (entry.context <= 0 || entry.context >= contextTokens) && covers(entry, needs);
+}
+
+// The nearest usable place, searching one side of the choice first and then the other. `undefined` means that
+// the whole ladder is unsuitable: a repair must not silently apply the original, known-bad place.
+function snapToUsable(
+  ladder: readonly Entry[],
+  index: number,
+  needs: ReadonlySet<string>,
+  blocked: ReadonlySet<string> = new Set(),
+  contextTokens = 0,
+  preference: Direction = "up",
+): number | undefined {
+  if (canUse(ladder[index], contextTokens, blocked, needs)) return index;
+  const first = preference === "up" ? 1 : -1;
+  for (const step of [first, -first]) {
+    for (let place = index + step; place >= 0 && place < ladder.length; place += step) {
+      if (canUse(ladder[place], contextTokens, blocked, needs)) return place;
+    }
+  }
+  return undefined;
+}
+
+// The media-only choice keeps its historical fallback when nothing covers the input: the choice stands,
+// and the caller explains why. Routing that also has cooling or window facts uses `snapToUsable` directly.
 function snapToCapable(ladder: readonly Entry[], index: number, needs: ReadonlySet<string>): number {
-  if (needs.size === 0 || covers(ladder[index], needs)) return index;
-  for (let up = index + 1; up < ladder.length; up += 1) if (covers(ladder[up], needs)) return up;
-  for (let down = index - 1; down >= 0; down -= 1) if (covers(ladder[down], needs)) return down;
-  return index;
+  return snapToUsable(ladder, index, needs) ?? index;
 }
 
 // The MCP servers of a request's tool set: the host builds those names as "mcp__<server>__<tool>", so the
@@ -800,13 +843,17 @@ function readRecord(value: unknown): MemoryRecord | undefined {
 
 // An auto-discovered plugin gets no options from the configuration: ctx.options is empty. The single-file form
 // reads them from the project instead; in the configured directory form `plugins[].options` wins per key.
-async function readOptionsFile(directory: string): Promise<Record<string, unknown>> {
+async function readOptionsFile(directory: string, problems?: string[]): Promise<Record<string, unknown>> {
   try {
     const value: unknown = JSON.parse(await readFile(path.join(directory, ".opencode", "autonomous-router.json"), "utf8"));
     if (!isRecord(value)) throw new Error("the top level is not an object");
     return value;
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) log(`options file ignored: ${describe(error)}`);
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      const message = `options file ignored: ${describe(error)}`;
+      log(message);
+      problems?.push(message);
+    }
     return {};
   }
 }
@@ -814,7 +861,11 @@ async function readOptionsFile(directory: string): Promise<Record<string, unknow
 export default Plugin.define({
   id: "autonomous-router",
   async setup(ctx) {
-    const { options, problems } = normalizeOptions({ ...(await readOptionsFile(ctx.location.directory)), ...ctx.options });
+    const fileProblems: string[] = [];
+    const fileOptions = await readOptionsFile(ctx.location.directory, fileProblems);
+    const normalized = normalizeOptions({ ...fileOptions, ...ctx.options });
+    const options = normalized.options;
+    const problems = [...fileProblems, ...normalized.problems];
     const reported = new Set<string>();
     const warnOnce = (key: string, message: string) => {
       if (reported.has(key)) return;
@@ -899,6 +950,9 @@ export default Plugin.define({
     const states = new Map<string, State>();
     // Sessions of the observation mode: counted and logged, never switched.
     const observed = new Map<string, { start: string; steps: number; turns: number }>();
+    // New sessions first seen under the pause may have run before the resume; their outcome must not make
+    // them look like old sessions the plugin never saw. The set is in-memory, like the route decision itself.
+    const deferred = new Set<string>();
     // Why a session is not routed, for the log, the status and the notice of its first turn.
     const unrouted = new Map<string, { reason: string; notice?: string }>();
     const notices = new Map<string, { text: string; turns: number }>();
@@ -932,8 +986,37 @@ export default Plugin.define({
     // The ranked orders seen in this process: the cache of record is the storage, this one saves the read.
     const rankMemory = new Map<string, readonly string[]>();
     const controller = new AbortController();
+    // Prompt repairs await an active tool/anchor switch instead of disappearing on `state.moving`. Every
+    // steering finally notifies this set; several waiting prompts then re-check and enter repair one by one.
+    const steeringWaiters = new Map<string, Set<() => void>>();
+    const notifySteering = (state: State): void => {
+      const waiters = steeringWaiters.get(state.sessionID);
+      steeringWaiters.delete(state.sessionID);
+      if (waiters) for (const resolve of waiters) resolve();
+    };
+    const waitForSteering = (state: State): Promise<void> => {
+      if (!state.moving) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          controller.signal.removeEventListener("abort", finish);
+          const current = steeringWaiters.get(state.sessionID);
+          current?.delete(finish);
+          if (current?.size === 0) steeringWaiters.delete(state.sessionID);
+          resolve();
+        };
+        const waiters = steeringWaiters.get(state.sessionID) ?? new Set<() => void>();
+        waiters.add(finish);
+        steeringWaiters.set(state.sessionID, waiters);
+        if (controller.signal.aborted) finish();
+        else controller.signal.addEventListener("abort", finish, { once: true });
+      });
+    };
     let catalog: Catalog = { ladder: [], byKey: new Map(), candidates: [], missing: [], explicit: false, warnings: [] };
     let catalogAt = 0;
+    let refreshing: Promise<void> | undefined;
     // What a session that is not routed needs to know, once: the notice lives through the first turn only.
     const leaveAlone = (sessionID: string, reason: string, notice?: string) => {
       if (unrouted.size > MAX_STATES) unrouted.clear();
@@ -945,19 +1028,30 @@ export default Plugin.define({
 
     // The list is incomplete while the plugin loads: models of configured providers appear later. So the catalog
     // is never read at setup, only when a session needs it.
-    const refreshCatalog = async () => {
-      const listed = await ctx.model.list();
-      catalog = buildCatalog(listed.data, options);
-      catalogAt = Date.now();
-      for (const warning of catalog.warnings) warnOnce(warning, warning);
-      // The order was not named by the configuration: the ranking may improve it. Cached, so a message of a
-      // routed session pays no request for it.
-      await rankLadder();
-      // The UI's choices go last, over every other order source; the base ladder is what they act on.
-      baseLadder = catalog.ladder;
-      catalog = withOverride(catalog, modelsOverride);
+    const refreshCatalog = async (): Promise<void> => {
+      // Parallel cold prompts share both the catalog read and its ranking request. A forced refresh that is
+      // already running is also the freshest one its callers can wait for.
+      if (refreshing) return refreshing;
+      const task = (async () => {
+        const listed = await ctx.model.list();
+        catalog = buildCatalog(listed.data, options);
+        catalogAt = Date.now();
+        for (const warning of catalog.warnings) warnOnce(warning, warning);
+        // The order was not named by the configuration: the ranking may improve it. Cached, so a message of a
+        // routed session pays no request for it.
+        await rankLadder();
+        // The UI's choices go last, over every other order source; the base ladder is what they act on.
+        baseLadder = catalog.ladder;
+        catalog = withOverride(catalog, modelsOverride);
+      })();
+      refreshing = task;
+      try {
+        await task;
+      } finally {
+        if (refreshing === task) refreshing = undefined;
+      }
     };
-    const ensureCatalog = () => (Date.now() - catalogAt > CATALOG_TTL_MS || catalog.byKey.size === 0 ? refreshCatalog() : Promise.resolve());
+    const ensureCatalog = () => refreshing ?? (Date.now() - catalogAt > CATALOG_TTL_MS || catalog.byKey.size === 0 ? refreshCatalog() : Promise.resolve());
     // A fresh ladder, read now: the callers keep this one reference, so a refresh by another session cannot move
     // the ground under a switch that is half done.
     const currentLadder = async (): Promise<readonly Entry[]> => {
@@ -1017,10 +1111,11 @@ export default Plugin.define({
     const modelToggle = async (ref: string): Promise<string> => {
       if (!catalog.byKey.has(ref) || baseLadder.every((entry) => entry.key !== ref)) return `"${ref}" is not a model of the ladder; nothing to switch.`;
       const disabled = modelsOverride?.disabled ?? [];
+      // Membership is not an arrangement: only modelMove writes the order snapshot. Without a hand-made
+      // snapshot the base ladder already remembers exactly where a re-enabled model belongs.
       const order = modelsOverride?.order ?? [];
       const nextDisabled = disabled.includes(ref) ? disabled.filter((key) => key !== ref) : [...disabled, ref];
-      const nextOrder = order.includes(ref) ? order : [...order, ref];
-      await setModelsOverride(nextDisabled.length > 0 || nextOrder.length > 0 ? { disabled: nextDisabled, order: nextOrder } : undefined);
+      await setModelsOverride(nextDisabled.length > 0 || order.length > 0 ? { disabled: nextDisabled, order: [...order] } : undefined);
       return nextDisabled.includes(ref)
         ? `${modelsDescribe(ref)} is switched off: the router will not pick it in this project.`
         : `${modelsDescribe(ref)} is switched on: it stands back at its ladder place.`;
@@ -1082,6 +1177,9 @@ export default Plugin.define({
         }
       }
       if (!order) {
+        // The UI can still rearrange an already cached ladder under the pause, but it must never turn that
+        // local action into a ranking request on a cold process.
+        if (paused) return;
         const model = dispatcherModel();
         if (!model) return;
         const answer = await ask(model, rankingPrompt(catalog.candidates), "ranking");
@@ -1199,11 +1297,20 @@ export default Plugin.define({
       if (manual && options.memoryLimit > 0) await writeRecord(state, { manual: true }).catch((error) => log(`the manual change of session ${state.sessionID} is not in the memory: ${describe(error)}`));
     };
 
-    const apply = async (sessionID: string, entry: Entry, rung: Rung | undefined): Promise<string> => {
+    const apply = async (sessionID: string, entry: Entry, rung: Rung | undefined, expected: string): Promise<ApplyResult> => {
+      // Every route waits on something: a catalog read, a dispatcher answer, or a host call. The decision is
+      // stale if the human paused or changed the model meanwhile; no caller may bypass this last gate.
+      if (paused) return { ok: false, reason: "paused" };
+      if (controller.signal.aborted) return { ok: false, reason: "gone" };
+      const info = await ctx.session.get({ sessionID });
+      if (!info) return { ok: false, reason: "gone" };
+      if (paused) return { ok: false, reason: "paused" };
+      if (controller.signal.aborted) return { ok: false, reason: "gone" };
+      if (appliedOf(info.model) !== expected) return { ok: false, reason: "manual" };
       const model = { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) };
       // Stored on the session, shown in the picker, used from the next model call on.
       await ctx.session.switchModel({ sessionID, model });
-      return `${entry.key}${rung ? `#${rung.id}` : ""}`;
+      return { ok: true, applied: `${entry.key}${rung ? `#${rung.id}` : ""}` };
     };
 
     // The window-blocked step up: the only thing that opens it is a compaction, so the router can queue one
@@ -1268,7 +1375,10 @@ export default Plugin.define({
         }
         const step = stepPosition(ladder, { index, rung: ladder[index].rungs.find((rung) => rung.id === variant), level: state.level }, direction, state.contextTokens, coolingKeys(), new Set(state.media));
         if (!step.moved) {
-          if (step.reason === "context") return { text: await handoffReply(state), switched: false, atLimit: true };
+          if (step.reason === "context") {
+            if (direction === "up") return { text: await handoffReply(state), switched: false, atLimit: true };
+            return { text: "Every lower model has a smaller context window than this session needs. Nothing changed.", switched: false, atLimit: true };
+          }
           return {
             text:
               step.reason === "media"
@@ -1280,7 +1390,19 @@ export default Plugin.define({
             atLimit: true,
           };
         }
-        state.applied = await apply(sessionID, ladder[step.moved.index], step.moved.rung);
+        const changed = await apply(sessionID, ladder[step.moved.index], step.moved.rung, state.applied);
+        if (!changed.ok) {
+          if (changed.reason === "manual") {
+            await forget(state, true);
+            return { text: "The model of this session was changed by hand: the router no longer steers it.", switched: false, atLimit: false };
+          }
+          return {
+            text: changed.reason === "paused" ? "The router is paused; no changes until it is resumed." : "The session is gone; nothing changed.",
+            switched: false,
+            atLimit: false,
+          };
+        }
+        state.applied = changed.applied;
         // Every step up counts: a start that needs more effort every time is not a clean start either.
         if (direction === "up") state.escalations += 1;
         state.index = step.moved.index;
@@ -1294,6 +1416,7 @@ export default Plugin.define({
         return { text, switched: true, atLimit: false };
       } finally {
         state.moving = false;
+        notifySteering(state);
       }
     };
 
@@ -1334,25 +1457,77 @@ export default Plugin.define({
       return undefined;
     };
 
-    // The router put the session on a model that is gone now: without a repair the next turn fails.
+    // The router put the session on a model that is gone or no longer fits a hard fact: without a repair the
+    // next turn fails. A vanished place keeps the old down-first fallback; an existing place is revalidated.
     const repair = async (state: State) => {
-      const ladder = await currentLadder();
-      if (ladder.length === 0) {
-        await forget(state, false);
-        log(`session ${state.sessionID}: its model ${state.applied} is no longer available and nothing can replace it`);
-        return;
+      // Repair shares the session's steering critical section with tool moves and anchor reroutes. Background
+      // MIME work is serialized on the same `steer:` queue; a tool move already under way wins this check.
+      if (state.moving) {
+        await waitForSteering(state);
+        if (controller.signal.aborted) return;
+        return repair(state);
       }
-      let index = Math.min(state.index, ladder.length - 1);
-      // A cooling model, or one the session's media does not fit, would fail the turn as surely as a
-      // vanished one: step below it first.
-      if (isCooling(ladder[index].key)) index = fallbackIndex(ladder, index, state.contextTokens, coolingKeys(), new Set(state.media)) ?? index;
-      const position = positionOf(ladder, index, state.level);
-      state.applied = await apply(state.sessionID, ladder[position.index], position.rung);
-      state.index = position.index;
-      state.level = position.level;
-      await saveMark(state);
-      log(`session ${state.sessionID}: its model left the catalog, moved to ${state.applied}`);
-      emitChanged("switch", { text: `repaired to ${state.applied}`, sessionID: state.sessionID });
+      state.moving = true;
+      try {
+        const ladder = await currentLadder();
+        if (ladder.length === 0) {
+          await forget(state, false);
+          leaveAlone(state.sessionID, `its model ${state.applied} is no longer available and nothing can replace it`, "The router has no model that can replace this session's vanished model. Pick a model by hand.");
+          return;
+        }
+        const key = split(state.applied)[0];
+        const current = ladder.findIndex((entry) => entry.key === key);
+        if (current === -1 && catalog.byKey.has(key)) {
+          // Switched off is not vanished: the ordinary off-ladder rule releases the session, never repairs it
+          // onto a model the user did not choose.
+          await forget(state, false);
+          leaveAlone(state.sessionID, `its model ${key} is no longer on the ladder`);
+          return;
+        }
+        const blocked = coolingKeys();
+        const needs = new Set(state.media);
+        // A preceding reroute may already have fixed the reason this repair was queued for.
+        if (current !== -1 && canUse(ladder[current], state.contextTokens, blocked, needs)) return;
+        let target: number | undefined;
+        if (current !== -1 && blocked.has(key)) {
+          // A quota repair only walks down. In particular, never move up on the next prompt after coolDown
+          // already decided that no lower fallback exists. The state survives until the temporary mark ends.
+          target = fallbackIndex(ladder, current, state.contextTokens, blocked, needs);
+          if (target === undefined) {
+            log(`session ${state.sessionID}: ${key} is cooling and nothing open fits below; it stays in place`);
+            return;
+          }
+        } else {
+          const index = current === -1 ? Math.min(state.index, ladder.length - 1) : current;
+          target = snapToUsable(ladder, index, needs, blocked, state.contextTokens, "down");
+        }
+        if (target === undefined) {
+          await forget(state, false);
+          leaveAlone(
+            state.sessionID,
+            `no open model has the window and media inputs this session needs (${state.media.join(", ") || "text"})`,
+            "The router has no open replacement with a wide enough window and the required attachment inputs. Pick a model by hand or suggest /compact.",
+          );
+          log(`session ${state.sessionID}: no suitable repair for ${state.applied}`);
+          return;
+        }
+        const position = positionOf(ladder, target, state.level);
+        const changed = await apply(state.sessionID, ladder[position.index], position.rung, state.applied);
+        if (!changed.ok) {
+          if (changed.reason === "manual") await forget(state, true);
+          else if (changed.reason === "gone") await forget(state, false);
+          return;
+        }
+        state.applied = changed.applied;
+        state.index = position.index;
+        state.level = position.level;
+        await saveMark(state);
+        log(`session ${state.sessionID}: its model left the catalog or stopped fitting, moved to ${state.applied}`);
+        emitChanged("switch", { text: `repaired to ${state.applied}`, sessionID: state.sessionID });
+      } finally {
+        state.moving = false;
+        notifySteering(state);
+      }
     };
 
     // The rate-limit fallback: the model that answered 429 goes cooling, and the session that hit it moves down
@@ -1380,7 +1555,12 @@ export default Plugin.define({
         const next = index === -1 ? undefined : fallbackIndex(ladder, index, state.contextTokens, coolingKeys(), new Set(state.media));
         if (next !== undefined) {
           const position = positionOf(ladder, next, state.level);
-          state.applied = await apply(sessionID, ladder[next], position.rung);
+          const changed = await apply(sessionID, ladder[next], position.rung, state.applied);
+          if (!changed.ok) {
+            if (changed.reason === "manual" || changed.reason === "gone") await forget(state, changed.reason === "manual");
+            return;
+          }
+          state.applied = changed.applied;
           state.index = next;
           state.level = position.level;
           await saveMark(state);
@@ -1405,35 +1585,48 @@ export default Plugin.define({
       if (observed.has(sessionID)) log(`observe: session ${sessionID} hit a rate limit on ${key}; nothing is switched`);
     };
 
-    const dispatcherModel = (): { providerID: string; id: string } | undefined => {
+    const dispatcherModel = (): { providerID: string; id: string; variant?: string } | undefined => {
       const ref = effectiveDispatcher();
       // The candidates, not the ladder: on a subscription the ladder can still be empty, and a named-but-gone
       // model must not kill the ranking. The auto picks walk past the cooling models.
       const pool = catalog.candidates.length > 0 ? catalog.candidates : [...catalog.byKey.values()];
       const open = (item: Entry): boolean => !isCooling(item.key);
-      const paid = pool.find((item) => item.input > 0 && open(item)) ?? pool.find(open) ?? pool[0];
+      const cheapestOf = (items: readonly Entry[]): Entry | undefined =>
+        items.reduce<Entry | undefined>((best, item) => (best === undefined || byPrice(item, best) < 0 ? item : best), undefined);
+      // `candidates` is the ranking universe, not a price-sorted list. The automatic cheap dispatcher must
+      // compare prices itself instead of depending on the host's catalog order or the user's pool order.
+      const paid = cheapestOf(pool.filter((item) => item.input > 0 && open(item))) ?? cheapestOf(pool.filter(open)) ?? pool[0];
       const entry =
         ref === "free"
-          ? (pool.find((item) => item.input === 0 && item.output === 0 && open(item)) ?? paid)
+          ? (cheapestOf(pool.filter((item) => item.input === 0 && item.output === 0 && open(item))) ?? paid)
           : ref === "cheapest"
             ? paid
             : catalog.byKey.get(ref);
       if (entry === undefined) {
         warnOnce("dispatcher", `the dispatcher model is unavailable (${ref}); the default stands`);
       }
-      return entry ? { providerID: entry.providerID, id: entry.id } : undefined;
+      if (!entry) return undefined;
+      // Auxiliary calls never inherit a provider default such as an implicit max. The configured Level is
+      // resolved on the actual dispatcher model; a fixed-effort model keeps its natural, unspecified form.
+      const rung = nearestRung(entry, options.dispatcherLevel);
+      return { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) };
     };
 
     // The last dispatcher call, for the status line: kind, outcome, latency. In memory only, and it never
     // enters a prompt — the tools' status is the only reader.
     let dispatcherLast: { kind: string; ok: boolean; ms: number; at: number; detail: string } | undefined;
-    const ask = async (model: { providerID: string; id: string }, prompt: string, kind: string): Promise<{ text: string } | { error: string }> => {
+    const ask = async (model: { providerID: string; id: string; variant?: string }, prompt: string, kind: string): Promise<{ text: string } | { error: string }> => {
       const started = Date.now();
       const abort = new AbortController();
+      const stop = () => abort.abort();
+      if (controller.signal.aborted) abort.abort();
+      else controller.signal.addEventListener("abort", stop, { once: true });
       const timer = setTimeout(() => abort.abort(), options.dispatcherTimeoutMs);
       try {
         // The signal closes the request to the provider: a timed-out dispatcher does not keep spending tokens.
+        // The setup's lifecycle shares it, so a reload does not leave a background route or briefing behind.
         const text = (await ctx.experimental.generate.text({ prompt, model }, { signal: abort.signal })).text;
+        if (abort.signal.aborted) throw new Error("dispatcher request aborted");
         dispatcherLast = { kind, ok: true, ms: Date.now() - started, at: Date.now(), detail: "" };
         emitChanged("dispatcher");
         return { text };
@@ -1444,6 +1637,7 @@ export default Plugin.define({
         return { error: why };
       } finally {
         clearTimeout(timer);
+        controller.signal.removeEventListener("abort", stop);
       }
     };
 
@@ -1506,7 +1700,8 @@ export default Plugin.define({
       });
       return [
         header,
-        '{"model":0,"level":"low|medium|high"}',
+        '{"model":0,"level":"low|medium|high","variant":"optional exact id from the chosen model\'s efforts"}',
+        "When variant is present, it must be listed for the chosen model and match level: none/minimal/low = low, medium = medium, high/xhigh/max/thinking = high. Omit it to let the router choose the nearest listed effort.",
         "Judge the work the message asks for, not the length of the reply: migrating or reviewing an architecture is deep even when the answer is one sentence, and a short factual question is fast.",
         "The harness counts both ways: many tools need a model that can drive them, while a mentioned skill may take part of the work off the model.",
         `Places: 0 is the most economical place, ${last} the most capable. Models:\n${lines.join("\n")}`,
@@ -1562,7 +1757,7 @@ export default Plugin.define({
             needs,
           );
           const answer = await ask(model, promptText, "first route");
-          const parsed = "text" in answer ? parseDecision(answer.text, ladder.length) : undefined;
+          const parsed = "text" in answer ? parseDecision(answer.text, ladder) : undefined;
           if (parsed) {
             decision = parsed;
             source = "dispatcher";
@@ -1574,13 +1769,27 @@ export default Plugin.define({
           }
         }
       }
-      // The media is a physical fact the dispatcher's judgment cannot override: slide the choice to a model
-      // that can read it. Nothing covers — the choice stands, the log tells why.
-      decision = { ...decision, model: snapToCapable(ladder, decision.model, needs) };
-      if (needs.size > 0 && !covers(ladder[decision.model], needs)) {
-        warnOnce("media", `no model on the ladder can read the session's media (${[...needs].join(", ")}); the choice stands`);
+      // Media and cooling are physical facts the dispatcher's judgment cannot override. Unknown capability
+      // lists still pass through `covers`; a known incompatible ladder is different: leave the session alone.
+      const blocked = coolingKeys();
+      const uncovered = needs.size > 0 && ladder.every((item) => !covers(item, needs));
+      if (uncovered) {
+        const why = `no model on the ladder can read the session's media (${[...needs].join(", ")})`;
+        warnOnce("media", `${why}; nothing is switched`);
+        leaveAlone(sessionID, why, `This session is not routed: ${why}. Its current model is left unchanged.`);
+        return;
       }
-      const position = positionOf(ladder, decision.model, decision.level);
+      const snapped = snapToUsable(ladder, decision.model, needs, blocked);
+      if (snapped === undefined) {
+        const why = needs.size > 0 ? "every model that can read this session's media is cooling from a rate limit" : "every model on the ladder is cooling from a rate limit";
+        // Cooling is temporary. Let this session try again even if the turn it ran unrouted already has an
+        // outcome; the ordinary old-session guard would otherwise make "try again later" impossible.
+        deferred.add(sessionID);
+        leaveAlone(sessionID, why, `This session is not routed: ${why}. Try again later or pick a model by hand.`);
+        return;
+      }
+      decision = { ...decision, model: snapped };
+      const position = positionOf(ladder, decision.model, decision.level, decision.variant);
       const entry = ladder[position.index];
       if (options.observe) {
         // Observation: the decision is logged with the cost of the turn, and nothing is switched.
@@ -1588,7 +1797,20 @@ export default Plugin.define({
         observed.set(sessionID, { start, steps: 0, turns: 0 });
         return;
       }
-      const applied = await apply(sessionID, entry, position.rung);
+      const changed = await apply(sessionID, entry, position.rung, start);
+      if (!changed.ok) {
+        if (changed.reason === "paused") {
+          deferred.add(sessionID);
+          leaveAlone(sessionID, "the router was paused while its first route was being chosen");
+        } else if (changed.reason === "manual") {
+          leaveAlone(sessionID, "its model was changed by hand while the first route was being chosen", "This session is not routed: its model was changed by hand while the router was deciding.");
+        }
+        return;
+      }
+      const applied = changed.applied;
+      deferred.delete(sessionID);
+      unrouted.delete(sessionID);
+      notices.delete(sessionID);
       const state: State = {
         sessionID,
         start: applied,
@@ -1656,7 +1878,7 @@ export default Plugin.define({
           "A coding session is already under way. Choose the model place and the reasoning effort for the work that remains. Answer with JSON only.";
         const needs = new Set(state.media);
         const answer = await ask(model, dispatcherPrompt(header, await recentSessions(), sections, needs), "re-route");
-        const parsed = "text" in answer ? parseDecision(answer.text, ladder.length) : undefined;
+        const parsed = "text" in answer ? parseDecision(answer.text, ladder) : undefined;
         if (!parsed) {
           warnOnce(
             "reroute",
@@ -1664,17 +1886,37 @@ export default Plugin.define({
           );
           return;
         }
-        // The media stays a physical fact here too: the judgment slides to a model that can read it.
-        const snapped = snapToCapable(ladder, parsed.model, needs);
-        if (snapped !== parsed.model) log(`reroute at ${why}: the chosen place cannot read the session's media, moved to place ${snapped}`);
-        const position = positionOf(ladder, snapped, parsed.level);
+        // Media, cooling and the current window stay hard facts here too. If every known capability list
+        // refuses the media, keep the session on its current model rather than deliberately making it worse.
+        const uncovered = needs.size > 0 && ladder.every((item) => !covers(item, needs));
+        if (uncovered) {
+          log(`reroute at ${why}: no model can read (${[...needs].join(", ")}); the session stays on ${state.applied}`);
+          if (options.notices)
+            notices.set(state.sessionID, {
+              text: `[autonomous-router] The route was left unchanged because no model on the ladder can read this session's attachments (${[...needs].join(", ")}).${TELL_ONCE}`,
+              turns: 0,
+            });
+          return;
+        }
+        const snapped = snapToUsable(ladder, parsed.model, needs, coolingKeys(), state.contextTokens);
+        if (snapped === undefined) {
+          log(`reroute at ${why}: no open model fits the session; it stays on ${state.applied}`);
+          return;
+        }
+        if (snapped !== parsed.model) log(`reroute at ${why}: the chosen place is blocked or cannot fit the session, moved to place ${snapped}`);
+        const position = positionOf(ladder, snapped, parsed.level, parsed.variant);
         const entry = ladder[position.index];
         const applied = `${entry.key}${position.rung ? `#${position.rung.id}` : ""}`;
         if (applied === state.applied) {
           log(`reroute at ${why}: the dispatcher kept ${state.applied}`);
           return;
         }
-        state.applied = await apply(state.sessionID, entry, position.rung);
+        const changed = await apply(state.sessionID, entry, position.rung, state.applied);
+        if (!changed.ok) {
+          if (changed.reason === "manual" || changed.reason === "gone") await forget(state, changed.reason === "manual");
+          return;
+        }
+        state.applied = changed.applied;
         const rungAt = (place: number, id: string | undefined): number => (id === undefined ? -1 : ladder[place].rungs.findIndex((item) => item.id === id));
         if (position.index > index || (position.index === index && rungAt(position.index, position.rung?.id) > rungAt(index, variant))) state.escalations += 1;
         state.index = position.index;
@@ -1685,6 +1927,7 @@ export default Plugin.define({
         emitChanged("switch", { text: `rerouted to ${applied}`, sessionID: state.sessionID });
       } finally {
         state.moving = false;
+        notifySteering(state);
       }
     };
 
@@ -1760,7 +2003,10 @@ export default Plugin.define({
       if (paused) {
         const state = states.get(sessionID);
         if (state) state.lastMessage = event.prompt.text.slice(0, 500);
-        else leaveAlone(sessionID, "the router is paused");
+        else {
+          if (info.time.busy === undefined && info.outcome === undefined) deferred.add(sessionID);
+          leaveAlone(sessionID, "the router is paused");
+        }
         return;
       }
       const state = states.get(sessionID) ?? (await restore(info));
@@ -1772,16 +2018,28 @@ export default Plugin.define({
         if (appliedOf(info.model) !== state.applied) {
           await forget(state, true);
         } else {
-          // The catalog is re-read on every message of a routed session: a model that vanished from the host must
-          // not fail the next turn.
+          // The catalog is re-read on every message of a routed session: a vanished model, a new cooling
+          // mark, a grown window, or media added by this message must not fail the next turn.
           await refreshCatalog();
-          if (!catalog.byKey.has(split(state.applied)[0])) await repair(state);
+          const key = split(state.applied)[0];
+          if (!catalog.byKey.has(key)) await repair(state);
+          else {
+            const index = catalog.ladder.findIndex((entry) => entry.key === key);
+            if (index !== -1 && !canUse(catalog.ladder[index], state.contextTokens, coolingKeys(), new Set(state.media))) await repair(state);
+          }
         }
         return;
       }
       if (observed.has(sessionID)) return;
-      // A session that already ran before the plugin saw it keeps its model: only a new one is routed.
-      if (info.time.busy !== undefined || info.outcome !== undefined) return;
+      const wasDeferred = deferred.delete(sessionID);
+      if (wasDeferred) {
+        // The old paused notice described the previous message, not the decision being made now.
+        unrouted.delete(sessionID);
+        notices.delete(sessionID);
+      }
+      // A session that already ran before the plugin saw it keeps its model. A session the plugin explicitly
+      // deferred under the pause is the exception: it was new then, and its first post-resume message routes it.
+      if (!wasDeferred && (info.time.busy !== undefined || info.outcome !== undefined)) return;
       if (await manualStart(info)) return;
       await route(sessionID, appliedOf(info.model), event.prompt.text, event.prompt, info.agent);
     };
@@ -1820,7 +2078,7 @@ export default Plugin.define({
       else {
         const dispatcher = catalog.byKey.size > 0 ? dispatcherModel() : undefined;
         const origin = dispatcherRef ? ` (chosen in the UI; the configured default is ${options.dispatcher})` : "";
-        lines.push(dispatcher ? `Dispatcher: ${dispatcher.providerID}/${dispatcher.id}${origin}.` : `Dispatcher: not read yet (${effectiveDispatcher()}).`);
+        lines.push(dispatcher ? `Dispatcher: ${dispatcher.providerID}/${dispatcher.id}${dispatcher.variant ? `#${dispatcher.variant}` : ""}${origin}.` : `Dispatcher: not read yet (${effectiveDispatcher()}).`);
       }
       if (dispatcherLast)
         lines.push(
@@ -1858,6 +2116,35 @@ export default Plugin.define({
       }
     };
     const disposers: Array<() => Promise<void>> = [];
+    // Slow model calls never sit in the one event subscription. A key names one kind of work for one session:
+    // a repeated anchor while that work is running coalesces instead of paying for a second dispatcher call.
+    const background = new Map<string, Promise<void>>();
+    const pendingBackground = new Map<string, () => Promise<void>>();
+    const scheduleBackground = (key: string, body: () => Promise<void>): void => {
+      if (controller.signal.aborted) return;
+      if (background.has(key)) {
+        // Keep the newest event, not the first one: its closure reads the latest summary/message/state after
+        // the active call finishes. Repeated events still cost at most one trailing dispatcher request.
+        pendingBackground.set(key, body);
+        return;
+      }
+      const task = (async () => {
+        try {
+          await body();
+        } catch (error) {
+          log(`${key} skipped: ${describe(error)}`);
+        }
+      })();
+      background.set(key, task);
+      void task.finally(() => {
+        if (background.get(key) === task) background.delete(key);
+        const next = pendingBackground.get(key);
+        if (next) {
+          pendingBackground.delete(key);
+          scheduleBackground(key, next);
+        }
+      });
+    };
     disposers.push((await ctx.session.hook("prompt", (event) => guard("routing", () => handlePrompt(event)))).dispose);
     // One call per model step: the step count and the size of the context, read from the request itself.
     disposers.push(
@@ -1877,7 +2164,17 @@ export default Plugin.define({
                 // of the file parts say the media kind where the file names only guessed.
                 state.agent = sanitizeIdList([event.agent])[0];
                 state.tools = { count: Object.keys(event.tools).length, mcp: mcpOf(event.tools) };
+                const before = state.media.length;
                 for (const kind of mimeKinds(event.messages)) if (!state.media.includes(kind)) state.media.push(kind);
+                if (state.media.length > before) {
+                  const currentKey = split(state.applied)[0];
+                  const index = catalog.ladder.findIndex((entry) => entry.key === currentKey);
+                  if (index !== -1 && !canUse(catalog.ladder[index], state.contextTokens, coolingKeys(), new Set(state.media))) {
+                    // The request is already built. This repair is asynchronous and takes effect no later than
+                    // the following model call, instead of pretending the current request changed its model.
+                    scheduleBackground(`steer:${event.sessionID}`, () => repair(state));
+                  }
+                }
                 return;
               }
               const watch = observed.get(event.sessionID);
@@ -1912,8 +2209,11 @@ export default Plugin.define({
               if (state) {
                 // The summary stays in memory only: it is big, and the next compaction replaces it.
                 state.compactionSummary = event.data.text.slice(0, 2000);
+                // The pre-compaction estimate describes a request that no longer exists. Unknown is the only
+                // honest size until the next context hook; otherwise the handoff rejects its target window.
+                state.contextTokens = 0;
                 state.handoffQueued = false;
-                await reroute(state, "the compaction");
+                scheduleBackground(`steer:${event.data.sessionID}`, () => reroute(state, "the compaction"));
               } else if (observed.has(event.data.sessionID)) {
                 log(`observe: session ${event.data.sessionID} compacted; nothing is switched in observation mode`);
               }
@@ -1929,7 +2229,7 @@ export default Plugin.define({
                   await forget(state, false);
                   log(`session ${state.sessionID}: agent ${agent} has a model of its own, the router no longer steers it`);
                 } else {
-                  await reroute(state, `the switch to agent ${agent}`);
+                  scheduleBackground(`steer:${event.data.sessionID}`, () => reroute(state, `the switch to agent ${agent}`));
                 }
               }
               continue;
@@ -1968,7 +2268,7 @@ export default Plugin.define({
             // The record above fixed which model failed; the fallback marks it cooling and moves the session
             // before the briefing is written, so the briefing never goes to the cooling model.
             if (event.type === "session.execution.failed") await coolDown(event.data.sessionID, "error" in event.data && isRecord(event.data.error) ? event.data.error : undefined);
-            if (state) await writeBriefing(state);
+            if (state) scheduleBackground(`briefing:${event.data.sessionID}`, () => writeBriefing(state));
           } catch (error) {
             log(`memory update skipped: ${describe(error)}`);
           }
@@ -1987,7 +2287,7 @@ export default Plugin.define({
         {
           paused,
           pausedFor: paused ? Date.now() - pausedAt : 0,
-          dispatcher: dispatcher ? `${dispatcher.providerID}/${dispatcher.id}` : "",
+          dispatcher: dispatcher ? `${dispatcher.providerID}/${dispatcher.id}${dispatcher.variant ? `#${dispatcher.variant}` : ""}` : "",
           ...(dispatcherLast ? { dispatcherLast: { ok: dispatcherLast.ok, ms: dispatcherLast.ms } } : {}),
           ...(modelsOverride && baseLadder.length > 0 ? { models: `${catalog.ladder.length}/${baseLadder.length}` } : {}),
           cooling: coolingList().length,
@@ -2040,6 +2340,14 @@ export default Plugin.define({
         }
         if (!dispatcherRefOk(ref)) {
           return { ...dispatcherView(), text: `"${ref}" is not a dispatcher choice: "cheapest", "free" or "providerID/modelID".` };
+        }
+        if (ref !== "cheapest" && ref !== "free") {
+          // A syntactically valid ref is not necessarily a model. Refuse it at the border, but never turn a
+          // paused picker into a fresh catalog/ranking read just to validate the typed form.
+          if (!paused) await ensureCatalog().catch(() => undefined);
+          if (!catalog.byKey.has(ref)) {
+            return { ...dispatcherView(), text: `"${ref}" is not an available dispatcher model; nothing changed.` };
+          }
         }
         return {
           text: await setDispatcherRef(ref === options.dispatcher ? undefined : ref),
@@ -2134,9 +2442,11 @@ export default Plugin.define({
 
     return async () => {
       controller.abort();
-      // The subscription ends on the signal; a host that keeps it open does not hold the reload.
+      // The subscription and background dispatcher calls end on the signal; a host that keeps either open
+      // does not hold the reload.
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([loop, new Promise<void>((resolve) => (timer = setTimeout(resolve, 1000)))]);
+      const draining = Promise.allSettled([loop, ...background.values()]).then(() => undefined);
+      await Promise.race([draining, new Promise<void>((resolve) => (timer = setTimeout(resolve, 1000)))]);
       clearTimeout(timer);
       for (const dispose of disposers) await dispose().catch(() => undefined);
       await rpcRegistration.dispose().catch(() => undefined);
@@ -2149,6 +2459,7 @@ export default Plugin.define({
 export {
   appliedOf,
   buildCatalog,
+  canUse,
   coolMs,
   covers,
   estimateTokens,
@@ -2172,6 +2483,7 @@ export {
   sanitizeIdList,
   sanitizeNote,
   snapToCapable,
+  snapToUsable,
   split,
   stepPosition,
   withOverride,

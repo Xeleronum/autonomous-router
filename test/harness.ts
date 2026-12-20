@@ -116,6 +116,7 @@ export interface Harness {
   /** Every `session.compact` call, in order. */
   compacted: Array<{ sessionID: string; delivery?: string }>;
   generateCalls: GenerateCall[];
+  modelReads: number;
   events: Array<{ type: string; data: Record<string, unknown> }>;
   models: ModelSpec[];
   /** When set, the next `storage.set` rejects once, like a locked database would. */
@@ -174,6 +175,7 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
     operations,
     compacted,
     generateCalls,
+    modelReads: 0,
     events,
     models,
     failNextSet: false,
@@ -210,7 +212,10 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
           list: async () => ({ location: { directory }, data: config.skills ?? [] }),
         },
         model: {
-          list: async () => ({ location: { directory }, data: models.map(catalogModel) }),
+          list: async () => {
+            harness.modelReads += 1;
+            return { location: { directory }, data: models.map(catalogModel) };
+          },
         },
         session: {
           get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),

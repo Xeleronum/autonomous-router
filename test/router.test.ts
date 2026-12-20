@@ -67,6 +67,11 @@ async function world(config: Parameters<typeof makeHarness>[0] = {}): Promise<{ 
   return { harness, cleanup };
 }
 
+async function writeProjectOptions(harness: Harness, value: Record<string, unknown> | string): Promise<void> {
+  await mkdir(path.join(harness.directory, ".opencode"), { recursive: true });
+  await writeFile(path.join(harness.directory, ".opencode", "autonomous-router.json"), typeof value === "string" ? value : JSON.stringify(value), "utf8");
+}
+
 function seedRecord(harness: Harness, sessionID: string, patch: Record<string, unknown>): void {
   harness.storage.set(
     `memory:${sessionID}`,
@@ -104,6 +109,65 @@ test("a fresh session is routed before its first step", async () => {
     assert.equal(harness.generateCalls.length, 2, "the ranking, then the dispatcher");
     assert.match(harness.generateCalls[0]?.prompt ?? "", /Order these coding models/);
     assert.equal(harness.generateCalls[1]?.model?.id, "tiny", "the cheapest paid model dispatches");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the dispatcher prompt carries the judgment rules", async () => {
+  const { harness, cleanup } = await world();
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Add a column to the users table");
+    const prompt = harness.generateCalls[1]?.prompt ?? "";
+    assert.match(prompt, /Judgment rules:/);
+    assert.match(prompt, /Prefer the most economical place that can do this work well/);
+    assert.match(prompt, /raise the level there before hopping to the next model/);
+    assert.match(prompt, /level: low for mechanical edits, renames and short answers/);
+    assert.match(prompt, /a place that failed similar work argues against it/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the ranking prompt reads a free price as a subscription, not weakness", async () => {
+  const { harness, cleanup } = await world();
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Add a column to the users table");
+    const ranking = harness.generateCalls.find((call) => call.prompt.includes("Order these coding models"))?.prompt ?? "";
+    assert.match(ranking, /a model priced free is a subscription or quota tariff, not a sign of weakness/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a non-active status rides the ranking prompt line", async () => {
+  const { harness, cleanup } = await world({
+    models: [
+      { id: "stable", input: 1, output: 2, variants: ["low", "high"] },
+      { id: "preview", input: 0, output: 0, variants: ["low", "high"], status: "beta" },
+    ],
+    options: { pool: ["test/stable", "test/preview"] },
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the typo");
+    const ranking = harness.generateCalls.find((call) => call.prompt.includes("Order these coding models"))?.prompt ?? "";
+    assert.match(ranking, /test\/preview\), free,.*status beta/);
+    assert.doesNotMatch(ranking, /test\/stable\),.*status active/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the adjust_cognition description warns against premature escalation", async () => {
+  const { harness, cleanup } = await world();
+  try {
+    const tool: unknown = harness.tools.get("adjust_cognition");
+    assert.ok(typeof tool === "object" && tool !== null && "description" in tool && typeof tool.description === "string");
+    assert.match(tool.description, /not yet a pattern/);
+    assert.match(tool.description, /routine wrap-up/);
   } finally {
     await cleanup();
   }
@@ -208,6 +272,51 @@ test("with the dispatcher off, the neutral default starts every session, whateve
     await harness.firePrompt("d1", "Спроектируй архитектуру миграции базы данных");
     assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "tiny", variant: "low" });
     assert.equal(harness.generateCalls.length, 0, "no dispatcher call when it is off");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the configured fallback chooses the initial place and level when the dispatcher is off", async () => {
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid"], llmDispatcher: false, fallbackPlace: 1, fallbackLevel: "high" },
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" });
+    assert.equal(harness.generateCalls.length, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the configured fallback clamps to a shrunken ladder after an off-schema answer", async () => {
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid"], fallbackPlace: 99, fallbackLevel: "high" },
+    generate: () => Promise.resolve("not json"),
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the configured fallback also decides after a dispatcher timeout", async () => {
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid"], fallbackPlace: 1, fallbackLevel: "medium", dispatcherTimeoutMs: 200 },
+    generate: (_input, options) =>
+      new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" }, "mid has no medium rung, so the nearest above decides");
   } finally {
     await cleanup();
   }
@@ -1541,6 +1650,20 @@ test("the user's notes reach the ranking and the dispatcher prompts", async () =
   }
 });
 
+test("option clamps and clipped notes are visible in the status", async () => {
+  const { harness, cleanup } = await world({
+    options: { dispatcherTimeoutMs: 300_000, notes: { "test/big": "first\nsecond\nthird" } },
+  });
+  try {
+    const report = await harness.callTool("router_control", { action: "status" }, "x");
+    assert.match(report, /Option warnings: .*dispatcherTimeoutMs: 300000 is out of range \[100, 120000\]; clamped to 120000/);
+    assert.match(report, /notes\["test\/big"\]: clipped to at most two lines and 250 characters/);
+    assert.doesNotMatch(report, /Options: .*dispatcherTimeoutMs/);
+  } finally {
+    await cleanup();
+  }
+});
+
 // The rate-limit fallback: the failing model goes cooling, its session moves down at once, the hysteresis of
 // the tool is not spent. Quota is account-wide, so a mark from one session protects the others.
 
@@ -1904,6 +2027,74 @@ test("a fresh status reads the catalog; a paused one from a cold process reads n
   }
 });
 
+test("status distinguishes an unavailable named dispatcher from a cold catalog", async () => {
+  const { harness, cleanup } = await world({ options: { ladder: ["test/tiny"], dispatcher: "test/missing" } });
+  try {
+    const report = await harness.callTool("router_control", { action: "status" }, "x");
+    assert.match(report, /Dispatcher: unavailable: not in the catalog \(test\/missing\)\./);
+    assert.doesNotMatch(report, /Dispatcher: not read yet/);
+    assert.equal(harness.generateCalls.length, 0, "a missing dispatcher cannot make a call");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("an explicit ladder that missed the catalog says which refs are unavailable", async () => {
+  const { harness, cleanup } = await world({ options: { ladder: ["old/tiny", "old/mid"], llmDispatcher: false } });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    const report = await harness.callTool("router_control", { action: "status" }, "s1");
+    assert.match(report, /the configuration names models that are not available: old\/tiny, old\/mid/);
+    assert.doesNotMatch(report, /deprecated or alpha/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a stale stored dispatcher falls back to the configured default and explains the status", async () => {
+  const harness = await makeHarness({
+    models: MODELS,
+    options: { ladder: ["test/tiny", "test/mid"], dispatcher: "test/mid" },
+    generate: defaultGenerate,
+  });
+  harness.storage.set(`dispatcher:${harness.directory}`, { schema: 1, ref: "old/dispatcher" });
+  const finish = await plugin.setup(harness.ctx());
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.equal(harness.generateCalls.at(-1)?.model?.id, "mid", "the configured default answers instead of a dead override");
+    const report = await harness.callTool("router_control", { action: "status" }, "s1");
+    assert.match(report, /old\/dispatcher.*unavailable|unavailable.*old\/dispatcher/);
+    assert.match(report, /test\/mid#high/);
+    assert.doesNotMatch(report, /Dispatcher: not read yet/);
+    assert.equal((harness.storage.get(`dispatcher:${harness.directory}`) as Record<string, unknown>).ref, "old/dispatcher", "a transient catalog miss does not erase the choice");
+    harness.models.push({ providerID: "old", id: "dispatcher", input: 1, output: 2, variants: ["low", "high"] });
+    harness.addSession({ id: "s2" });
+    await harness.firePrompt("s2", "Continue");
+    assert.equal(harness.generateCalls.at(-1)?.model?.providerID, "old", "the stored choice resumes when its model returns");
+    assert.equal(harness.generateCalls.at(-1)?.model?.id, "dispatcher");
+  } finally {
+    if (finish) await finish();
+  }
+});
+
+test("the rpc explicitly resets a stored dispatcher override", async () => {
+  const { harness, cleanup } = await world();
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await handlers.dispatcher({ ref: "test/big" });
+    assert.equal(harness.storage.has(`dispatcher:${harness.directory}`), true);
+    const reset = await handlers.dispatcherReset({});
+    assert.match(reset.text, /override is lifted/);
+    assert.equal(reset.current, "cheapest");
+    assert.equal(harness.storage.has(`dispatcher:${harness.directory}`), false);
+  } finally {
+    await cleanup();
+  }
+});
+
 test("pause and resume are idempotent", async () => {
   const { harness, cleanup } = await world();
   try {
@@ -1962,7 +2153,7 @@ test("the rpc bridge registers its methods and answers like the tool does", asyn
     assert.ok(harness.rpcs.has("autonomous-router"), "the bridge is registered under the plugin id");
     const handlers = harness.rpcs.get("autonomous-router")?.handlers;
     assert.ok(handlers, "the handlers are reachable");
-    assert.deepEqual(Object.keys(handlers).sort(), ["auto", "dispatcher", "line", "modelMove", "modelToggle", "models", "modelsReset", "pause", "resume", "status"]);
+    assert.deepEqual(Object.keys(handlers).sort(), ["auto", "dispatcher", "dispatcherReset", "line", "modelMove", "modelToggle", "models", "modelsReset", "pause", "reload", "resume", "status"]);
     harness.addSession({ id: "s1" });
     await harness.firePrompt("s1", "Fix the bug");
     assert.match(String((await handlers.status({ sessionID: "s1" })).text), /effort level: low/);
@@ -2049,6 +2240,138 @@ test("the dispatcher is changed over the rpc and it steers the pick", async () =
     assert.equal((await handlers.dispatcher({ ref: "no-such" })).text.includes("not a dispatcher choice"), true);
     assert.match((await handlers.dispatcher({ ref: "test/nope" })).text, /not an available dispatcher model/);
     assert.equal(harness.storage.has(`dispatcher:${harness.directory}`), false, "a nonexistent valid-looking ref is not persisted");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the rpc reload applies the project file transactionally and keeps tool registration stable", async () => {
+  const { harness, cleanup } = await world({ options: { llmDispatcher: false } });
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await writeProjectOptions(harness, {
+      ladder: ["test/mid"],
+      llmDispatcher: true,
+      fallbackLevel: "high",
+      dispatcherTimeoutMs: 300_000,
+      control: false,
+    });
+    const reply = await handlers.reload({});
+    assert.match(reply.text, /Options reloaded\./);
+    assert.match(reply.text, /control require a full plugin reload/);
+    assert.equal(harness.tools.has("router_control"), true, "the cacheable tool prefix does not change in place");
+    const report = await handlers.status({});
+    assert.match(report.text, /Ladder, cheap to capable: test\/mid/);
+    assert.match(report.text, /Option warnings: .*dispatcherTimeoutMs: 300000.*clamped to 120000/);
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" });
+    assert.equal(harness.generateCalls.length, 0, "the static ctx.options still override the file's llmDispatcher");
+
+    await writeProjectOptions(harness, "{not json");
+    const failed = await handlers.reload({});
+    assert.match(failed.text, /Options reload failed:.*previous options stand/);
+    harness.addSession({ id: "s2" });
+    await harness.firePrompt("s2", "Continue");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" }, "malformed JSON keeps the last known good options");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("reload under the pause changes options without reading the catalog or calling the dispatcher", async () => {
+  const { harness, cleanup } = await world({ options: { llmDispatcher: false } });
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await handlers.pause({});
+    const before = harness.modelReads;
+    await writeProjectOptions(harness, { ladder: ["test/mid"], fallbackLevel: "high" });
+    assert.match((await handlers.reload({})).text, /catalog will be read after resume/);
+    assert.equal(harness.modelReads, before);
+    assert.equal(harness.generateCalls.length, 0);
+    await handlers.resume({});
+    const report = await handlers.status({});
+    assert.match(report.text, /Ladder, cheap to capable: test\/mid/);
+    assert.ok(harness.modelReads > before, "the first post-resume status rebuilds the invalidated catalog");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("reload re-ranks when the notes are ranking input changed", async () => {
+  const { harness, cleanup } = await world();
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await handlers.status({});
+    assert.equal(rankingCalls(harness), 1);
+    await writeProjectOptions(harness, { notes: { "test/big": "the new strongest model" } });
+    await handlers.reload({});
+    assert.equal(rankingCalls(harness), 2, "the old model-set cache key cannot reuse a prompt with different notes");
+    assert.match(harness.generateCalls.filter((call) => call.prompt.includes("Order these coding models")).at(-1)?.prompt ?? "", /the new strongest model/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("reload prevents an in-flight initial dispatcher answer from switching under old options", async () => {
+  const gate = deferredGate();
+  const requestAborted = deferredGate();
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid"] },
+    generate: async (_input, options) => {
+      options?.signal?.addEventListener("abort", () => requestAborted.open(), { once: true });
+      await gate.promise;
+      return '{"model":1,"level":"high"}';
+    },
+  });
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await writeProjectOptions(harness, { ladder: ["test/tiny", "test/mid"], llmDispatcher: false });
+    harness.addSession({ id: "s1" });
+    const routing = harness.firePrompt("s1", "Fix the bug");
+    await harness.settle();
+    assert.equal(harness.generateCalls.length, 1);
+    let reloadDone = false;
+    const reloading = handlers.reload({}).then((reply) => {
+      reloadDone = true;
+      return reply;
+    });
+    await harness.settle();
+    assert.equal(reloadDone, false, "reload waits for the old worker to settle");
+    assert.equal(harness.switched.length, 0);
+    await requestAborted.promise;
+    gate.open();
+    await routing;
+    await reloading;
+    assert.equal(harness.switched.length, 0, "the aborted old decision cannot cross the config generation");
+    harness.addSession({ id: "s2" });
+    await harness.firePrompt("s2", "Continue");
+    assert.deepEqual(harness.switched, [{ sessionID: "s2", model: { providerID: "test", id: "tiny", variant: "low" } }]);
+  } finally {
+    gate.open();
+    await cleanup();
+  }
+});
+
+test("reload preserves the models override and reapplies it to the new ladder", async () => {
+  const { harness, cleanup } = await world({ options: { ladder: ["test/tiny", "test/mid"], llmDispatcher: false } });
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await handlers.modelToggle({ ref: "test/tiny" });
+    await writeProjectOptions(harness, { ladder: ["test/tiny", "test/mid"], fallbackLevel: "high" });
+    await handlers.reload({});
+    const view = await handlers.models({});
+    assert.deepEqual(view.active?.map((row) => row.ref), ["test/mid"]);
+    assert.deepEqual(view.inactive?.map((row) => row.ref), ["test/tiny"]);
+    assert.equal(view.customized, true);
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" });
   } finally {
     await cleanup();
   }

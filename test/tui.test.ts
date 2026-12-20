@@ -6,11 +6,13 @@ import { parseRouterCommand } from "../.opencode/plugins/autonomous-router/tui.t
 test("router commands match case-insensitively", () => {
   assert.deepEqual(parseRouterCommand("  MoDeLs  "), { action: "models" });
   assert.deepEqual(parseRouterCommand("MODELS   RESET"), { action: "modelsReset" });
+  assert.deepEqual(parseRouterCommand("ReLoAd"), { action: "reload" });
   assert.deepEqual(parseRouterCommand("StAtUs"), { action: "status" });
   assert.deepEqual(parseRouterCommand("PAUSE"), { action: "pause" });
   assert.deepEqual(parseRouterCommand("ReSuMe"), { action: "resume" });
   assert.deepEqual(parseRouterCommand("AuTo"), { action: "auto" });
   assert.deepEqual(parseRouterCommand("DISPATCHER"), { action: "dispatcher" });
+  assert.deepEqual(parseRouterCommand("DiSpAtChEr   ReSeT"), { action: "dispatcherReset" });
 });
 
 test("a dispatcher reference keeps its original case", () => {

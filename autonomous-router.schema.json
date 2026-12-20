@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/Xeleronum/autonomous-router/main/autonomous-router.schema.json",
   "title": "autonomous-router options",
-  "description": "Settings of the autonomous-router OpenCode plugin. Read from .opencode/autonomous-router.json; for the directory plugin form the options in the OpenCode configuration win per key.",
+  "description": "Settings of the autonomous-router OpenCode plugin. Read from .opencode/autonomous-router.json; for the directory plugin form the options in the OpenCode configuration win per key. Finite numeric values outside the documented ranges are clamped with a warning; invalid types are ignored.",
   "type": "object",
   "additionalProperties": false,
   "definitions": {
@@ -43,9 +43,9 @@
     "notes": {
       "type": "object",
       "propertyNames": { "pattern": "^[^/\\s#]+/[^#\\s]+$" },
-      "additionalProperties": { "type": "string", "maxLength": 120 },
+      "additionalProperties": { "type": "string", "maxLength": 250 },
       "maxProperties": 30,
-      "description": "One short line per model — a user hint for the ranking and the dispatcher."
+      "description": "Up to 250 characters and two meaningful lines per model; lines are joined with '; '. Clipping is reported as a warning. A user hint for the ranking and the dispatcher."
     },
     "dispatcher": {
       "anyOf": [
@@ -54,7 +54,7 @@
         { "$ref": "#/definitions/modelRef" }
       ],
       "default": "cheapest",
-      "description": "Who judges the task: \"cheapest\" (the cheapest ladder model), \"free\" (a free model) or an explicit model. A per-project override chosen via \"/router dispatcher\" wins over this value."
+      "description": "Who judges the task: \"cheapest\" (the cheapest ladder model), \"free\" (a free model) or an explicit model. A per-project override chosen via \"/router dispatcher\" wins over this value; if its model is gone, this configured default is used temporarily until \"/router dispatcher reset\" or the model's return."
     },
     "dispatcherLevel": {
       "type": "string",
@@ -65,14 +65,26 @@
     "llmDispatcher": {
       "type": "boolean",
       "default": true,
-      "description": "false — never ask the dispatcher; sessions start at the cheapest end of the ladder."
+      "description": "false — never ask the dispatcher; the initial route uses fallbackPlace and fallbackLevel."
+    },
+    "fallbackPlace": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Initial ladder place when the dispatcher is off, unavailable or off-schema. Clamped to the current ladder after the models override, then adjusted by the media/cooling gates."
+    },
+    "fallbackLevel": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "default": "low",
+      "description": "Effort of the initial fallback, resolved to the nearest existing variant of the chosen model. It does not affect re-routes or dispatcherLevel."
     },
     "dispatcherTimeoutMs": {
       "type": "number",
       "minimum": 100,
       "maximum": 120000,
       "default": 60000,
-      "description": "How long to wait for a dispatcher answer, ms. No answer at the initial route: start at the cheapest; at a re-route: no model change."
+      "description": "How long to wait for a dispatcher answer, ms. Finite out-of-range numbers are clamped with a warning. No answer at the initial route: use the configured fallback; at a re-route: no model change."
     },
     "maxSwitchesPerTurn": {
       "type": "number",

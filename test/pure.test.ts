@@ -8,6 +8,7 @@ import {
   covers,
   compactCostThreshold,
   estimateTokens,
+  fallbackDecision,
   fallbackIndex,
   fingerprint,
   formatContext,
@@ -204,6 +205,15 @@ test("stepPosition walks past cooling neighbors and reports when everything is c
   assert.deepEqual(bothKinds, { moved: undefined, reason: "context" });
 });
 
+test("fallbackDecision keeps the configured level and clamps to the current ladder", () => {
+  const catalog = buildCatalog(paid, noConfig);
+  assert.deepEqual(fallbackDecision(catalog.ladder, { fallbackPlace: 1, fallbackLevel: "high" }), { model: 1, level: "high" });
+  assert.deepEqual(fallbackDecision(catalog.ladder, { fallbackPlace: 99, fallbackLevel: "medium" }), {
+    model: catalog.ladder.length - 1,
+    level: "medium",
+  });
+});
+
 test("fallbackIndex: the first open place strictly below", () => {
   const catalog = buildCatalog(paid, noConfig);
   const ladder = catalog.ladder;
@@ -375,10 +385,11 @@ test("parseRanking and isPermutation take a permutation and nothing else", () =>
   assert.equal(isPermutation("nope", keys), false);
 });
 
-test("sanitizeNote: like a briefing, shorter", () => {
-  assert.equal(sanitizeNote("great at quick edits\nand renames"), "great at quick edits and renames");
+test("sanitizeNote: two meaningful lines, bounded and sanitized", () => {
+  assert.equal(sanitizeNote("great at quick edits\nand renames"), "great at quick edits; and renames");
+  assert.equal(sanitizeNote("first\nsecond\nthird"), "first; second");
   assert.equal(sanitizeNote("a\u0000b"), "ab");
-  assert.equal(sanitizeNote("x".repeat(200)), "x".repeat(120));
+  assert.equal(sanitizeNote("x".repeat(300)), "x".repeat(250));
   assert.equal(sanitizeNote("   "), "");
 });
 
@@ -418,8 +429,8 @@ test("parseRef splits at the first slash, keeping slashed model ids", () => {
   assert.equal(parseRef("just-a-name"), undefined);
 });
 
-test("normalizeOptions reports bad values and keeps the defaults", () => {
-  const { options, problems } = normalizeOptions({
+test("normalizeOptions reports bad values, clamps finite ranges and keeps the defaults", () => {
+  const { options, problems, warnings } = normalizeOptions({
     tiers: { fast: "test/tiny", balanced: "test/mid", deep: "test/big" },
     dispatcher: "test/mid",
     dispatcherLevel: "low",
@@ -434,22 +445,46 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
   assert.equal(options.dispatcher, "test/mid");
   assert.equal(options.dispatcherLevel, "low");
   assert.equal(options.observe, true);
-  assert.equal(options.cooldownMs, 120_000);
-  assert.equal(options.maxSwitchesPerTurn, 2);
+  assert.equal(options.cooldownMs, 0);
+  assert.equal(options.maxSwitchesPerTurn, 20);
   assert.deepEqual(problems.sort(), [
-    "cooldownMs: expected a number from 0 to 3600000",
     'option "explicitModel" was removed: new sessions are routed regardless of their starting model',
     'unknown option "escalate"',
     'unknown option "unknown"',
-    "maxSwitchesPerTurn: expected a number from 0 to 20",
+  ].sort());
+  assert.deepEqual(warnings.sort(), [
+    "cooldownMs: -5 is out of range [0, 3600000]; clamped to 0",
+    "maxSwitchesPerTurn: 99 is out of range [0, 20]; clamped to 20",
   ].sort());
   const empty = normalizeOptions({});
   assert.equal(empty.options.dispatcher, "cheapest");
   assert.equal(empty.options.dispatcherLevel, "high");
   assert.deepEqual(empty.problems, []);
+  assert.deepEqual(empty.warnings, []);
   const badLevel = normalizeOptions({ dispatcherLevel: "max" });
   assert.equal(badLevel.options.dispatcherLevel, "high");
   assert.deepEqual(badLevel.problems, ['dispatcherLevel: expected "low", "medium" or "high"']);
+});
+
+test("normalizeOptions clamps every numeric range but rejects non-finite values", () => {
+  const clamped = normalizeOptions({
+    dispatcherTimeoutMs: 300_000,
+    memoryLimit: -1,
+    compactCostTokens: 1,
+    compactCostWindow: 2,
+  });
+  assert.equal(clamped.options.dispatcherTimeoutMs, 120_000);
+  assert.equal(clamped.options.memoryLimit, 0);
+  assert.equal(clamped.options.compactCostTokens, 30_000);
+  assert.equal(clamped.options.compactCostWindow, 1);
+  assert.deepEqual(clamped.problems, []);
+  assert.equal(clamped.warnings.length, 4);
+  const invalid = normalizeOptions({ dispatcherTimeoutMs: Number.NaN, cooldownMs: Number.POSITIVE_INFINITY, memoryLimit: "many" });
+  assert.equal(invalid.options.dispatcherTimeoutMs, 60_000);
+  assert.equal(invalid.options.cooldownMs, 120_000);
+  assert.equal(invalid.options.memoryLimit, 200);
+  assert.equal(invalid.problems.length, 3);
+  assert.deepEqual(invalid.warnings, []);
 });
 
 test("normalizeOptions reads the ladder, the pool, the notes and the fallback switch", () => {
@@ -461,14 +496,34 @@ test("normalizeOptions reads the ladder, the pool, the notes and the fallback sw
   });
   assert.deepEqual(good.options.ladder, ["test/tiny", "test/mid"]);
   assert.deepEqual(good.options.pool, ["test/tiny", "test/mid"]);
-  assert.deepEqual(good.options.notes, { "test/tiny": "quick edits second line" });
+  assert.deepEqual(good.options.notes, { "test/tiny": "quick edits; second line" });
   assert.equal(good.options.rateLimitFallback, false);
   assert.deepEqual(good.problems, []);
+  assert.deepEqual(good.warnings, []);
+  const clipped = normalizeOptions({ notes: { "test/tiny": "first\nsecond\nthird" } });
+  assert.deepEqual(clipped.options.notes, { "test/tiny": "first; second" });
+  assert.deepEqual(clipped.problems, []);
+  assert.deepEqual(clipped.warnings, ['notes["test/tiny"]: clipped to at most two lines and 250 characters']);
   const bad = normalizeOptions({ ladder: ["test/tiny", "not-a-ref"], notes: { "test/tiny": "fine", "no ref": "x" }, rateLimitFallback: "yes" });
   assert.deepEqual(bad.options.ladder, [], "a partly bad list is dropped whole");
   assert.deepEqual(bad.options.notes, {}, "one bad note drops the whole map");
   assert.equal(bad.options.rateLimitFallback, true);
   assert.equal(bad.problems.length, 3);
+});
+
+test("normalizeOptions validates the initial fallback place and level", () => {
+  const good = normalizeOptions({ fallbackPlace: 1, fallbackLevel: "high" });
+  assert.equal(good.options.fallbackPlace, 1);
+  assert.equal(good.options.fallbackLevel, "high");
+  assert.deepEqual(good.problems, []);
+  assert.deepEqual(normalizeOptions({}).options.fallbackPlace, 0);
+  assert.deepEqual(normalizeOptions({}).options.fallbackLevel, "low");
+  for (const fallbackPlace of [-1, 1.5, Number.NaN, "1"]) {
+    const bad = normalizeOptions({ fallbackPlace });
+    assert.equal(bad.options.fallbackPlace, 0);
+    assert.deepEqual(bad.problems, ["fallbackPlace: expected a non-negative integer"]);
+  }
+  assert.deepEqual(normalizeOptions({ fallbackLevel: "max" }).problems, ['fallbackLevel: expected "low", "medium" or "high"']);
 });
 
 test("normalizeOptions reads the control switch and keeps its default", () => {

@@ -12,7 +12,7 @@ import { ROUTER_RPC } from "./bridge.ts";
 import type { BoxRenderable, RGBA } from "@opentui/core";
 
 type RouterCommand =
-  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "auto" | "dispatcher" }
+  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "auto" | "dispatcher" | "dispatcherReset" | "reload" }
   | { action: "setDispatcher"; ref: string };
 
 /** Parse slash-command arguments without changing the case of a model reference. */
@@ -21,11 +21,13 @@ export function parseRouterCommand(input: string | undefined): RouterCommand {
   const command = arg.toLowerCase().replace(/\s+/g, " ");
   if (command === "models") return { action: "models" };
   if (command === "models reset") return { action: "modelsReset" };
+  if (command === "reload") return { action: "reload" };
   if (command === "status") return { action: "status" };
   if (command === "pause") return { action: "pause" };
   if (command === "resume") return { action: "resume" };
   if (command === "auto") return { action: "auto" };
   if (command === "dispatcher") return { action: "dispatcher" };
+  if (command === "dispatcher reset") return { action: "dispatcherReset" };
   const dispatcher = /^dispatcher\s+(.+)$/i.exec(arg);
   if (dispatcher) return { action: "setDispatcher", ref: dispatcher[1].trim() };
   return { action: "menu" };
@@ -148,6 +150,14 @@ export default Plugin.define({
         fail("status");
       }
     };
+    const reloadRouter = async (): Promise<void> => {
+      try {
+        const reply = await router.reload({}, rpcOptions);
+        ctx.ui.toast.show({ message: reply.text, variant: reply.text.startsWith("Options reloaded") ? "success" : "error" });
+      } catch {
+        fail("reload");
+      }
+    };
     // The /router menu: the actions instead of typed arguments. The pause/resume item is labeled by
     // the current state — one best-effort read before the dialog; on a failure the menu still opens,
     // and the pause action stays idempotent anyway.
@@ -190,6 +200,14 @@ export default Plugin.define({
         ctx.ui.toast.show({ message: applied.text });
       } catch {
         fail("dispatcher");
+      }
+    };
+    const resetDispatcher = async (): Promise<void> => {
+      try {
+        const reply = await router.dispatcherReset({}, rpcOptions);
+        ctx.ui.toast.show({ message: reply.text });
+      } catch {
+        fail("dispatcher reset");
       }
     };
     // The dispatcher picker: the choices come from the server part (the two auto picks plus every
@@ -414,10 +432,12 @@ export default Plugin.define({
             const command = parseRouterCommand(input);
             if (command.action === "models") return manageModels();
             if (command.action === "modelsReset") return resetModels();
+            if (command.action === "reload") return reloadRouter();
             if (command.action === "status") return showStatus();
             if (command.action === "pause" || command.action === "resume") return toggle(command.action);
             if (command.action === "auto") return runAuto();
             if (command.action === "dispatcher") return chooseDispatcher();
+            if (command.action === "dispatcherReset") return resetDispatcher();
             if (command.action === "setDispatcher") return applyDispatcher(command.ref);
             return showMenu();
           },

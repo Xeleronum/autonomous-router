@@ -44,10 +44,12 @@ interface Options {
   ladder: string[]; // "providerID/modelID" list, the whole ladder in order; empty: tiers, then pool, then the rest
   tiers: Tiers; // "providerID/modelID" per tier, cheap to capable; empty: ladder, then pool, then the rest
   pool: string[]; // "providerID/modelID" list: the only models allowed, order left to the ranking
-  notes: Record<string, string>; // one line per model, the user's hint for the ranking and the dispatcher
+  notes: Record<string, string>; // up to two lines per model (250 characters), the user's hint for the ranking and the dispatcher
   dispatcher: string; // "cheapest" | "free" | "providerID/modelID"
   dispatcherLevel: Level; // the explicit effort of the auxiliary dispatcher calls, resolved on its model
   llmDispatcher: boolean;
+  fallbackPlace: number; // the initial ladder place when no dispatcher decision is available
+  fallbackLevel: Level; // the initial effort for that fallback, resolved through nearestRung
   dispatcherTimeoutMs: number;
   maxSwitchesPerTurn: number;
   cooldownMs: number;
@@ -189,6 +191,20 @@ interface AutoResult {
   ok: boolean;
 }
 
+interface DispatcherModel {
+  providerID: string;
+  id: string;
+  variant?: string;
+}
+
+interface DispatcherResolution {
+  requested: string;
+  effective: string;
+  storedUnavailable?: string;
+  unavailable?: string;
+  model?: DispatcherModel;
+}
+
 type ApplyResult = { ok: true; applied: string } | { ok: false; reason: "paused" | "manual" | "gone" | "stale" };
 type RestoreResult = { kind: "missing" } | { kind: "released" } | { kind: "restored"; state: State };
 
@@ -233,6 +249,8 @@ const DEFAULTS: Options = {
   dispatcher: "cheapest",
   dispatcherLevel: "high",
   llmDispatcher: true,
+  fallbackPlace: 0,
+  fallbackLevel: "low",
   dispatcherTimeoutMs: 60_000,
   maxSwitchesPerTurn: 2,
   cooldownMs: 120_000,
@@ -470,8 +488,9 @@ function stepPosition(ladder: readonly Entry[], current: Position, direction: Di
   return { moved: undefined, reason: tooNarrow ? "context" : mediaBlocked ? "media" : blockedOnly ? "cooling" : "limit" };
 }
 
-function normalizeOptions(raw: Record<string, unknown>): { options: Options; problems: string[] } {
+function normalizeOptions(raw: Record<string, unknown>): { options: Options; problems: string[]; warnings: string[] } {
   const problems: string[] = [];
+  const warnings: string[] = [];
   const options: Options = { ...DEFAULTS, tiers: {} };
   const ref = (value: unknown): string | undefined => (typeof value === "string" && parseRef(value) ? value : undefined);
   for (const [key, value] of Object.entries(raw)) {
@@ -501,17 +520,21 @@ function normalizeOptions(raw: Record<string, unknown>): { options: Options; pro
           break;
         }
         const notes: Record<string, string> = {};
+        const noteWarnings: string[] = [];
         let good = true;
         for (const [model, note] of Object.entries(value)) {
-          const line = typeof note === "string" ? sanitizeNote(note) : "";
-          if (!ref(model) || !line || Object.keys(notes).length >= MAX_NOTES) {
+          const cleaned = typeof note === "string" ? noteValue(note) : { text: "", truncated: false };
+          if (!ref(model) || !cleaned.text || Object.keys(notes).length >= MAX_NOTES) {
             good = false;
             break;
           }
-          notes[model] = line;
+          notes[model] = cleaned.text;
+          if (cleaned.truncated) noteWarnings.push(`notes["${model}"]: clipped to at most two lines and 250 characters`);
         }
-        if (good) options.notes = notes;
-        else bad(`an object "providerID/modelID" -> one short line per model, at most ${MAX_NOTES} entries`);
+        if (good) {
+          options.notes = notes;
+          warnings.push(...noteWarnings);
+        } else bad(`an object "providerID/modelID" -> up to two short lines per model, at most ${MAX_NOTES} entries`);
         break;
       }
       case "dispatcher": {
@@ -520,12 +543,17 @@ function normalizeOptions(raw: Record<string, unknown>): { options: Options; pro
         else bad('"cheapest", "free" or "providerID/modelID"');
         break;
       }
-      case "dispatcherLevel": {
+      case "dispatcherLevel":
+      case "fallbackLevel": {
         const found = LEVELS.find((level) => level === value);
-        if (found) options.dispatcherLevel = found;
+        if (found) options[key] = found;
         else bad('"low", "medium" or "high"');
         break;
       }
+      case "fallbackPlace":
+        if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) options.fallbackPlace = value;
+        else bad("a non-negative integer");
+        break;
       case "llmDispatcher":
       case "tool":
       case "control":
@@ -550,15 +578,18 @@ function normalizeOptions(raw: Record<string, unknown>): { options: Options; pro
       case "compactCostTokens":
       case "compactCostWindow": {
         const [min, max] = RANGES[key];
-        if (typeof value === "number" && Number.isFinite(value) && value >= min && value <= max) options[key] = value;
-        else bad(`a number from ${min} to ${max}`);
+        if (typeof value === "number" && Number.isFinite(value)) {
+          const clamped = Math.min(max, Math.max(min, value));
+          options[key] = clamped;
+          if (clamped !== value) warnings.push(`${key}: ${value} is out of range [${min}, ${max}]; clamped to ${clamped}`);
+        } else bad(`a finite number from ${min} to ${max}`);
         break;
       }
       default:
         problems.push(`unknown option "${key}"`);
     }
   }
-  return { options, problems };
+  return { options, problems, warnings };
 }
 
 // The first {...} of an answer as JSON, when it is one.
@@ -617,10 +648,11 @@ function parseRoutingBrief(text: string): string | undefined {
   return brief.length >= 8 ? brief : undefined;
 }
 
-// The neutral default stands when the dispatcher is off, unavailable or answers off-schema: the lowest
-// place of the ladder, without reading the text. Conservative by money — reaching the right effort is
-// the duty of the adjustments the model asks for, not of the start.
-const DEFAULT_DECISION: Decision = { model: 0, level: "low" };
+// The configured neutral default stands only when the initial dispatcher is off, unavailable or off-schema.
+// Later routing failures keep the current model. A shrunken ladder clamps the place before the hard-fact snap.
+function fallbackDecision(ladder: readonly Entry[], config: Pick<Options, "fallbackPlace" | "fallbackLevel">): Decision {
+  return { model: Math.min(config.fallbackPlace, ladder.length - 1), level: config.fallbackLevel };
+}
 
 // A ranking answer, or a cached one: a permutation of exactly these keys, else nothing.
 function isPermutation(value: unknown, keys: readonly string[]): value is readonly string[] {
@@ -663,20 +695,39 @@ function hashKeys(keys: readonly string[]): string {
   return (hash >>> 0).toString(16);
 }
 
-// Legacy short-line sanitizer for configuration notes. The multiline rolling state has its own bounded sanitizer
+// Legacy short-line sanitizer for configuration text. The multiline rolling state has its own bounded sanitizer
 // below; neither free-form string can carry host hard facts such as media or window limits.
-function sanitizeBriefing(text: string): string {
+function cleanBriefing(text: string): string {
   const line = text.replace(/\s+/g, " ").trim();
   let clean = "";
   for (const character of line) {
     const code = character.codePointAt(0) ?? 0;
     if (code >= 32 && code !== 127) clean += character;
   }
-  return clean.slice(0, 160);
+  return clean;
 }
 
-// The user's note about a model: one short line, sanitized like a briefing, so a config cannot break a prompt.
+function sanitizeBriefing(text: string): string {
+  return cleanBriefing(text).slice(0, 160);
+}
+
+// A user's model note keeps two meaningful lines without letting one config entry break the prompt's line shape.
+function noteValue(text: string): { text: string; truncated: boolean } {
+  const lines = text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(cleanBriefing)
+    .filter((line) => line.length > 0);
+  const joined = lines.slice(0, 2).join("; ");
+  return { text: joined.slice(0, 250), truncated: lines.length > 2 || joined.length > 250 };
+}
+
 function sanitizeNote(text: string): string {
+  return noteValue(text).text;
+}
+
+// Skill descriptions stay short: their limit is independent of the user's richer model notes.
+function sanitizeSkillNote(text: string): string {
   return sanitizeBriefing(text).slice(0, 120);
 }
 
@@ -1018,19 +1069,25 @@ function readRecord(value: unknown): MemoryRecord | undefined {
 
 // An auto-discovered plugin gets no options from the configuration: ctx.options is empty. The single-file form
 // reads them from the project instead; in the configured directory form `plugins[].options` wins per key.
-async function readOptionsFile(directory: string, problems?: string[]): Promise<Record<string, unknown>> {
+type OptionsFileResult = { ok: true; value: Record<string, unknown> } | { ok: false; error: string };
+
+async function readOptionsFileResult(directory: string): Promise<OptionsFileResult> {
   try {
     const value: unknown = JSON.parse(await readFile(path.join(directory, ".opencode", "autonomous-router.json"), "utf8"));
     if (!isRecord(value)) throw new Error("the top level is not an object");
-    return value;
+    return { ok: true, value };
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-      const message = `options file ignored: ${describe(error)}`;
-      log(message);
-      problems?.push(message);
-    }
-    return {};
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return { ok: true, value: {} };
+    return { ok: false, error: `options file ignored: ${describe(error)}` };
   }
+}
+
+async function readOptionsFile(directory: string, problems?: string[]): Promise<Record<string, unknown>> {
+  const result = await readOptionsFileResult(directory);
+  if (result.ok) return result.value;
+  log(result.error);
+  problems?.push(result.error);
+  return {};
 }
 
 export default Plugin.define({
@@ -1039,8 +1096,12 @@ export default Plugin.define({
     const fileProblems: string[] = [];
     const fileOptions = await readOptionsFile(ctx.location.directory, fileProblems);
     const normalized = normalizeOptions({ ...fileOptions, ...ctx.options });
-    const options = normalized.options;
-    const problems = [...fileProblems, ...normalized.problems];
+    let options = normalized.options;
+    let problems = [...fileProblems, ...normalized.problems];
+    let optionWarnings = [...normalized.warnings];
+    let configGeneration = 0;
+    let reloadPending = false;
+    let reloadInFlight: Promise<string> | undefined;
     const reported = new Set<string>();
     const warnOnce = (key: string, message: string) => {
       if (reported.has(key)) return;
@@ -1048,6 +1109,7 @@ export default Plugin.define({
       log(message);
     };
     for (const problem of problems) warnOnce(problem, `ignored ${problem}`);
+    for (const warning of optionWarnings) warnOnce(warning, `options warning: ${warning}`);
 
     // The pause: the steering stops for the whole project, the observation and the memory keep working. The
     // flag lives in the storage, so a reload does not quietly wake the router behind the user's back; a
@@ -1074,7 +1136,7 @@ export default Plugin.define({
     };
     // The change notice to the TUI parts, published over the rpc bridge. Nothing is registered at this
     // point of the setup, so it starts as a no-op and takes the real publisher once the bridge is in.
-    let emitChanged: (kind: "pause" | "resume" | "switch" | "cool" | "dispatcher" | "models", extra?: { text?: string; sessionID?: string }) => void = () => undefined;
+    let emitChanged: (kind: "pause" | "resume" | "switch" | "cool" | "dispatcher" | "models" | "reload", extra?: { text?: string; sessionID?: string }) => void = () => undefined;
     // The one reply both the router_control tool and the rpc bridge answer with; it also carries the
     // change notice to the TUI parts, which toast it.
     const setPausedReply = async (wanted: boolean): Promise<string> => {
@@ -1196,6 +1258,7 @@ export default Plugin.define({
     // The ranked orders seen in this process: the cache of record is the storage, this one saves the read.
     const rankMemory = new Map<string, readonly string[]>();
     const controller = new AbortController();
+    const dispatcherRequests = new Set<AbortController>();
     // Prompt repairs await an active tool/anchor switch instead of disappearing on `state.moving`. Every
     // steering finally notifies this set; several waiting prompts then re-check and enter repair one by one.
     const steeringWaiters = new Map<string, Set<() => void>>();
@@ -1241,15 +1304,19 @@ export default Plugin.define({
     const refreshCatalog = async (): Promise<void> => {
       // Parallel cold prompts share both the catalog read and its ranking request. A forced refresh that is
       // already running is also the freshest one its callers can wait for.
+      if (reloadPending || controller.signal.aborted) return;
       if (refreshing) return refreshing;
+      const generation = configGeneration;
       const task = (async () => {
         const listed = await ctx.model.list();
+        if (generation !== configGeneration || reloadPending || controller.signal.aborted) return;
         catalog = buildCatalog(listed.data, options);
         catalogAt = Date.now();
         for (const warning of catalog.warnings) warnOnce(warning, warning);
         // The order was not named by the configuration: the ranking may improve it. Cached, so a message of a
         // routed session pays no request for it.
-        await rankLadder();
+        await rankLadder(generation);
+        if (generation !== configGeneration || reloadPending || controller.signal.aborted) return;
         // The UI's choices go last, over every other order source; the base ladder is what they act on.
         baseLadder = catalog.ladder;
         catalog = withOverride(catalog, modelsOverride);
@@ -1365,7 +1432,7 @@ export default Plugin.define({
     // copy. The answer is validated as a permutation, so a sloppy model cannot place anything foreign.
     const rankingPrompt = (candidates: readonly Entry[]): string =>
       [
-        "Order these coding models from the most economical for routine work to the most capable for hard architecture and long context. Use what you know about these model families, and the notes: a note is the user's word on where that model is strong.",
+        "Order these coding models from the most economical for routine work to the most capable for hard architecture and long context. Use what you know about these model families, and the notes: a note is the user's word on where that model is strong. Weigh the listed facts — the window, the efforts, the inputs; a model priced free is a subscription or quota tariff, not a sign of weakness, so place it by capability.",
         'Answer with JSON only: {"order":["providerID/modelID", ...]} — the same ids, each exactly once, no other ids.',
         `Models:\n${candidates.map((item) => `- ${describeModel(item)}`).join("\n")}`,
       ].join("\n\n");
@@ -1373,14 +1440,16 @@ export default Plugin.define({
     // The order of the models when no configuration names it: the dispatcher model ranks every candidate from
     // the most economical to the most capable — the price cannot place a free-per-token model. One request per
     // set of models, cached in the storage; a wrong or missing answer keeps the price order.
-    const rankLadder = async (): Promise<void> => {
-      if (catalog.explicit || !options.llmDispatcher) return;
+    const rankLadder = async (generation: number): Promise<void> => {
+      if (catalog.explicit || !options.llmDispatcher || generation !== configGeneration || reloadPending) return;
       const keys = catalog.candidates.map((entry) => entry.key);
       if (keys.length < 2) return;
-      const cacheKey = `${RANK_PREFIX}${hashKeys(keys)}`;
+      // Notes are ranking input: editing them must not reuse an order cached under the old prompt.
+      const cacheKey = `${RANK_PREFIX}${hashKeys(keys.map((key) => `${key}\n${options.notes[key] ?? ""}`))}`;
       let order = rankMemory.get(cacheKey);
       if (!order) {
         const stored = await ctx.storage.get(cacheKey).catch(() => undefined);
+        if (generation !== configGeneration || reloadPending) return;
         if (isRecord(stored) && isPermutation(stored.order, keys)) {
           order = stored.order;
           rankMemory.set(cacheKey, order);
@@ -1389,10 +1458,11 @@ export default Plugin.define({
       if (!order) {
         // The UI can still rearrange an already cached ladder under the pause, but it must never turn that
         // local action into a ranking request on a cold process.
-        if (paused) return;
+        if (paused || reloadPending) return;
         const model = dispatcherModel();
         if (!model) return;
         const answer = await ask(model, rankingPrompt(catalog.candidates), "ranking");
+        if (generation !== configGeneration || reloadPending) return;
         const parsed = "text" in answer ? parseRanking(answer.text, keys) : undefined;
         if (!parsed) {
           warnOnce("ranking", `the model ranking ${"error" in answer ? `failed: ${answer.error}` : "answered off-schema"}; the order falls back to prices`);
@@ -1404,6 +1474,7 @@ export default Plugin.define({
         await pruneRanks(cacheKey).catch((error) => log(`old rankings stayed: ${describe(error)}`));
         log(`ranking: ${order.join(" < ")}`);
       }
+      if (generation !== configGeneration || reloadPending) return;
       const ladder = order.map((key) => catalog.byKey.get(key)).filter((entry): entry is Entry => entry !== undefined);
       if (ladder.length === keys.length) catalog = { ...catalog, ladder, warnings: catalog.warnings.filter((warning) => warning !== NO_ORDER_WARNING) };
     };
@@ -1537,22 +1608,31 @@ export default Plugin.define({
       if (manual && options.memoryLimit > 0) await writeRecord(state, { manual: true }).catch((error) => log(`the manual change of session ${state.sessionID} is not in the memory: ${describe(error)}`));
     };
 
+    let activeApplies = 0;
     const apply = async (sessionID: string, entry: Entry, rung: Rung | undefined, expected: string, guard?: (info: SessionInfo | undefined) => boolean, allowPaused = false): Promise<ApplyResult> => {
       // Every route waits on something: a catalog read, a dispatcher answer, or a host call. The decision is
-      // stale if the human paused or changed the model meanwhile; no caller may bypass this last gate.
-      if (paused && !allowPaused) return { ok: false, reason: "paused" };
-      if (controller.signal.aborted) return { ok: false, reason: "gone" };
-      if (guard && !guard(undefined)) return { ok: false, reason: "stale" };
-      const info = await ctx.session.get({ sessionID });
-      if (!info) return { ok: false, reason: "gone" };
-      if (paused && !allowPaused) return { ok: false, reason: "paused" };
-      if (controller.signal.aborted) return { ok: false, reason: "gone" };
-      if (guard && !guard(info)) return { ok: false, reason: "stale" };
-      if (appliedOf(info.model) !== expected) return { ok: false, reason: "manual" };
-      const model = { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) };
-      // Stored on the session, shown in the picker, used from the next model call on.
-      await ctx.session.switchModel({ sessionID, model });
-      return { ok: true, applied: `${entry.key}${rung ? `#${rung.id}` : ""}` };
+      // stale if the human paused, changed the model or reloaded the options meanwhile.
+      if (reloadPending) return { ok: false, reason: "stale" };
+      activeApplies += 1;
+      const generation = configGeneration;
+      try {
+        if (paused && !allowPaused) return { ok: false, reason: "paused" };
+        if (controller.signal.aborted) return { ok: false, reason: "gone" };
+        if (guard && !guard(undefined)) return { ok: false, reason: "stale" };
+        const info = await ctx.session.get({ sessionID });
+        if (!info) return { ok: false, reason: "gone" };
+        if (reloadPending || generation !== configGeneration) return { ok: false, reason: "stale" };
+        if (paused && !allowPaused) return { ok: false, reason: "paused" };
+        if (controller.signal.aborted) return { ok: false, reason: "gone" };
+        if (guard && !guard(info)) return { ok: false, reason: "stale" };
+        if (appliedOf(info.model) !== expected) return { ok: false, reason: "manual" };
+        const model = { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) };
+        // Stored on the session, shown in the picker, used from the next model call on. Reload waits for this call.
+        await ctx.session.switchModel({ sessionID, model });
+        return { ok: true, applied: `${entry.key}${rung ? `#${rung.id}` : ""}` };
+      } finally {
+        activeApplies -= 1;
+      }
     };
 
     // The window-blocked step up: the only thing that opens it is a compaction, so the router can queue one
@@ -1573,6 +1653,7 @@ export default Plugin.define({
     const move = async (sessionID: string, direction: Direction): Promise<MoveResult> => {
       const state = states.get(sessionID);
       if (!state) return { text: "Router state is missing; nothing changed.", switched: false, atLimit: false };
+      if (reloadPending) return { text: "The router options are being reloaded; nothing changed.", switched: false, atLimit: false };
       if (paused) return { text: "The router is paused; no changes until it is resumed.", switched: false, atLimit: false };
       if (state.handoff) return { text: "A compaction handoff is pending; no competing switch is allowed. Do not call this tool again until it settles.", switched: false, atLimit: false };
       // Check, switch and count are one critical section: parallel calls get one switch, not one each.
@@ -1859,8 +1940,8 @@ export default Plugin.define({
       if (observed.has(sessionID)) log(`observe: session ${sessionID} hit a rate limit on ${key}; nothing is switched`);
     };
 
-    const dispatcherModel = (): { providerID: string; id: string; variant?: string } | undefined => {
-      const ref = effectiveDispatcher();
+    const dispatcherResolution = (): DispatcherResolution => {
+      const requested = effectiveDispatcher();
       // The candidates, not the ladder: on a subscription the ladder can still be empty, and a named-but-gone
       // model must not kill the ranking. The auto picks walk past the cooling models.
       const pool = catalog.candidates.length > 0 ? catalog.candidates : [...catalog.byKey.values()];
@@ -1870,28 +1951,52 @@ export default Plugin.define({
       // `candidates` is the ranking universe, not a price-sorted list. The automatic cheap dispatcher must
       // compare prices itself instead of depending on the host's catalog order or the user's pool order.
       const paid = cheapestOf(pool.filter((item) => item.input > 0 && open(item))) ?? cheapestOf(pool.filter(open)) ?? pool[0];
-      const entry =
+      const entryFor = (ref: string): Entry | undefined =>
         ref === "free"
           ? (cheapestOf(pool.filter((item) => item.input === 0 && item.output === 0 && open(item))) ?? paid)
           : ref === "cheapest"
             ? paid
             : catalog.byKey.get(ref);
-      if (entry === undefined) {
-        warnOnce("dispatcher", `the dispatcher model is unavailable (${ref}); the default stands`);
+      let effective = requested;
+      let storedUnavailable: string | undefined;
+      let entry = entryFor(effective);
+      // A UI choice survives a provider rename, but a temporary catalog gap must not kill the dispatcher.
+      // Keep the stored ref for a later recovery and use the configured default for the actual calls.
+      if (!entry && dispatcherRef === requested) {
+        storedUnavailable = requested;
+        effective = options.dispatcher;
+        entry = entryFor(effective);
       }
-      if (!entry) return undefined;
+      const unavailable = !entry && effective !== "cheapest" && effective !== "free" ? effective : undefined;
+      if (storedUnavailable) {
+        warnOnce(
+          `dispatcher-stored:${storedUnavailable}:${effective}`,
+          `the stored dispatcher model is unavailable (${storedUnavailable}); ${entry ? `using the configured default ${effective}` : "the configured default is unavailable too"}`,
+        );
+      } else if (unavailable) {
+        warnOnce(`dispatcher:${unavailable}`, `the dispatcher model is unavailable (${unavailable}); the default stands`);
+      }
+      if (!entry) return { requested, effective, ...(storedUnavailable ? { storedUnavailable } : {}), ...(unavailable ? { unavailable } : {}) };
       // Auxiliary calls never inherit a provider default such as an implicit max. The configured Level is
       // resolved on the actual dispatcher model; a fixed-effort model keeps its natural, unspecified form.
       const rung = nearestRung(entry, options.dispatcherLevel);
-      return { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) };
+      return {
+        requested,
+        effective,
+        ...(storedUnavailable ? { storedUnavailable } : {}),
+        model: { providerID: entry.providerID, id: entry.id, ...(rung ? { variant: rung.id } : {}) },
+      };
     };
+    const dispatcherModel = (): DispatcherModel | undefined => dispatcherResolution().model;
 
     // The last dispatcher call, for the status line: kind, outcome, latency. In memory only, and it never
     // enters a prompt — the tools' status is the only reader.
     let dispatcherLast: { kind: string; ok: boolean; ms: number; at: number; detail: string } | undefined;
     const ask = async (model: { providerID: string; id: string; variant?: string }, prompt: string, kind: string): Promise<{ text: string } | { error: string }> => {
+      if (reloadPending || controller.signal.aborted) return { error: "options reload in progress" };
       const started = Date.now();
       const abort = new AbortController();
+      dispatcherRequests.add(abort);
       const stop = () => abort.abort();
       if (controller.signal.aborted) abort.abort();
       else controller.signal.addEventListener("abort", stop, { once: true });
@@ -1905,11 +2010,12 @@ export default Plugin.define({
         emitChanged("dispatcher");
         return { text };
       } catch (error) {
-        const why = abort.signal.aborted ? `no answer within ${options.dispatcherTimeoutMs} ms` : describe(error);
+        const why = reloadPending ? "options reload in progress" : abort.signal.aborted ? `no answer within ${options.dispatcherTimeoutMs} ms` : describe(error);
         dispatcherLast = { kind, ok: false, ms: Date.now() - started, at: Date.now(), detail: why };
         emitChanged("dispatcher");
         return { error: why };
       } finally {
+        dispatcherRequests.delete(abort);
         clearTimeout(timer);
         controller.signal.removeEventListener("abort", stop);
       }
@@ -1936,12 +2042,15 @@ export default Plugin.define({
         .slice(-10);
     };
 
-    // One model as a prompt line: the facts the host knows plus the user's note. Both prompts use it.
+    // One model as a prompt line: the facts the host knows plus the user's note. Both prompts use it. A status
+    // other than active is a fact of the catalog too: the default filter drops deprecated/alpha, but a hand pool
+    // can carry them, and the dispatcher should see what it is placing.
     const describeModel = (item: Entry): string => {
       const price = item.input === 0 && item.output === 0 ? "free" : `$${item.input}/M in, $${item.output}/M out`;
       const note = options.notes[item.key];
       const inputs = item.inputs.length > 0 ? `, inputs ${item.inputs.join("+")}` : "";
-      return `${item.name} (${item.key}), ${price}, window ${Math.round(item.context / 1000)}k tokens, efforts ${item.rungs.map((rung) => rung.id).join("/") || "fixed"}${inputs}${note ? `, note: ${note}` : ""}`;
+      const status = item.status !== "active" ? `, status ${item.status}` : "";
+      return `${item.name} (${item.key}), ${price}, window ${Math.round(item.context / 1000)}k tokens, efforts ${item.rungs.map((rung) => rung.id).join("/") || "fixed"}${inputs}${status}${note ? `, note: ${note}` : ""}`;
     };
 
     // The mentioned skills with the descriptions the user wrote for them: configuration text, of the same
@@ -1956,11 +2065,11 @@ export default Plugin.define({
       }
       return wanted.map((id) => {
         const description = data?.find((skill) => skill.id === id)?.description;
-        return description ? `${id} — ${sanitizeNote(description)}` : id;
+        return description ? `${id} — ${sanitizeSkillNote(description)}` : id;
       });
     };
 
-    // The dispatcher prompt: the fixed header, the JSON shape, the judgment rule, the ladder as numbered places
+    // The dispatcher prompt: the fixed header, the JSON shape, the judgment rules, the ladder as numbered places
     // with the facts and the cooling marks, the recent sessions, then the task sections. The header is the
     // caller's: the first route and the re-route ask in different words. `needs` names the media the session
     // carries: models that cannot read it are marked, but the judgment stays the dispatcher's.
@@ -1982,8 +2091,13 @@ export default Plugin.define({
         header,
         response,
         "When variant is present, it must be listed for the chosen model and match level: none/minimal/low = low, medium = medium, high/xhigh/max/thinking = high. Omit it to let the router choose the nearest listed effort.",
-        "Judge the work the message asks for, not the length of the reply: migrating or reviewing an architecture is deep even when the answer is one sentence, and a short factual question is fast.",
-        "The harness counts both ways: many tools need a model that can drive them, while a mentioned skill may take part of the work off the model.",
+        "Judgment rules:\n" +
+          "1. Judge the work the message asks for, not the length of the reply: migrating or reviewing an architecture is deep even when the answer is one sentence, and a short factual question is fast.\n" +
+          "2. Prefer the most economical place that can do this work well; spend a higher place only on evidence the work needs it.\n" +
+          "3. When the session already has a place (named below): keep it while it can do the work; if only the effort is short, raise the level there before hopping to the next model — a model switch re-reads the context cold.\n" +
+          "4. level: low for mechanical edits, renames and short answers; medium for ordinary implementation and debugging; high for architecture, security review, concurrency and unfamiliar domains.\n" +
+          "5. The harness counts both ways: many tools need a model that can drive them, while a mentioned skill may take part of the work off the model.\n" +
+          "6. Recent sessions are the router's own records: a place that failed similar work argues against it, a place that finished it argues for it.",
         `Places: 0 is the most economical place, ${last} the most capable. Models:\n${lines.join("\n")}`,
         `Recent sessions:\n${recent.join("\n") || "none"}`,
         ...sections,
@@ -1991,23 +2105,26 @@ export default Plugin.define({
     };
 
     const route = async (sessionID: string, start: string, text: string, prompt: PromptInput["prompt"], agent: string | undefined): Promise<void> => {
-      if (paused) return;
+      if (paused || reloadPending) return;
+      const generation = configGeneration;
       await ensureCatalog();
+      if (generation !== configGeneration || reloadPending) return;
       // A model the configuration names that is missing right after the load usually means the list is not
       // complete yet — a configured provider may still be authenticating: read it once more.
       const ref = effectiveDispatcher();
       const namedDispatcher = ref !== "cheapest" && ref !== "free" ? ref : undefined;
       if (catalog.missing.length > 0 || (namedDispatcher !== undefined && !catalog.byKey.has(namedDispatcher))) await refreshCatalog();
+      if (generation !== configGeneration || reloadPending) return;
       const ladder = catalog.ladder;
       if (ladder.length === 0) {
         // No order and no ranking answer: the session runs on the model it started with, and the user is told why.
         const why =
           catalog.byKey.size === 0
             ? "no chat model with tool calling is available"
-            : catalog.candidates.length === 0
-              ? "every chat model with tool calling is deprecated or alpha"
-              : catalog.missing.length > 0
-                ? `the configuration names models that are not available: ${catalog.missing.join(", ")}`
+            : catalog.missing.length > 0
+              ? `the configuration names models that are not available: ${catalog.missing.join(", ")}`
+              : catalog.candidates.length === 0
+                ? "every chat model with tool calling is deprecated or alpha"
                 : options.llmDispatcher
                   ? 'the model ranking did not answer; set "ladder" in .opencode/autonomous-router.json to order the models by hand'
                   : 'the router has no model order and the ranking is off; set "ladder" in .opencode/autonomous-router.json or turn llmDispatcher on';
@@ -2016,7 +2133,7 @@ export default Plugin.define({
         return;
       }
       let source: Source = "default";
-      let decision: Decision = DEFAULT_DECISION;
+      let decision: Decision = fallbackDecision(ladder, options);
       // What the session carries from the start: the media of its attachments, the mentioned skills, the agent.
       const needs = mediaKinds(prompt.files ?? []);
       const skills = sanitizeIdList((prompt.skills ?? []).map((skill) => skill.id));
@@ -2037,13 +2154,14 @@ export default Plugin.define({
             needs,
           );
           const answer = await ask(model, promptText, "first route");
+          if (generation !== configGeneration || reloadPending) return;
           const parsed = "text" in answer ? parseDecision(answer.text, ladder) : undefined;
           if (parsed) {
             decision = parsed;
             source = "dispatcher";
           } else {
             warnOnce(
-              "dispatcher",
+              "dispatcher-call",
               `the dispatcher ${"error" in answer ? `failed: ${answer.error}` : `answered off-schema: ${JSON.stringify(answer.text.slice(0, 120))}`}; the default stands`,
             );
           }
@@ -2071,6 +2189,7 @@ export default Plugin.define({
       decision = { ...decision, model: snapped };
       const position = positionOf(ladder, decision.model, decision.level, decision.variant);
       const entry = ladder[position.index];
+      if (generation !== configGeneration || reloadPending) return;
       if (options.observe) {
         // Observation: the decision is logged with the cost of the turn, and nothing is switched.
         log(`observe: session ${sessionID}, ${source} chose ${entry.key}${position.rung ? `#${position.rung.id}` : ""}; the session runs on ${start}`);
@@ -2079,6 +2198,7 @@ export default Plugin.define({
       }
       const changed = await apply(sessionID, entry, position.rung, start, (current) => current === undefined || current.agent === agent);
       if (!changed.ok) {
+        if (reloadPending || generation !== configGeneration) return;
         if (changed.reason === "stale") {
           const latest = await ctx.session.get({ sessionID });
           if (latest) {
@@ -2413,6 +2533,8 @@ export default Plugin.define({
     // One background call after an execution both compresses new evidence and chooses the next route. Compaction and
     // agent anchors use the same worker, so no independent briefing request can race the route with a stale summary.
     const runDispatcher = async (state: State, trigger: RoutingTrigger): Promise<void> => {
+      if (reloadPending) return;
+      const generation = configGeneration;
       const blockedByHandoff = state.handoff !== undefined && trigger !== "compaction";
       const wantsRoute = !blockedByHandoff && (trigger === "auto" || (trigger !== "compression" && options.reroute));
       const needsWork = trigger === "execution" || trigger === "compression" ? wantsRoute || options.briefing : wantsRoute;
@@ -2421,6 +2543,8 @@ export default Plugin.define({
       const revision = state.revision;
       const agent = state.agent;
       const fresh = () =>
+        generation === configGeneration &&
+        !reloadPending &&
         !paused &&
         !controller.signal.aborted &&
         states.get(state.sessionID) === state &&
@@ -2633,12 +2757,21 @@ export default Plugin.define({
         lines.push(why ? `This session is not routed: ${why}.` : "This session is not routed: it is a child session, or it started before the router saw it.");
       }
       // The dispatcher model is named only when it is on and the catalog has been read; from a cold process
-      // the status would otherwise log a misleading "unavailable" warning. An override names its origin.
+      // the status would otherwise log a misleading "unavailable" warning. A stale override names its fallback.
       if (!options.llmDispatcher) lines.push("Dispatcher: off.");
       else {
-        const dispatcher = catalog.byKey.size > 0 ? dispatcherModel() : undefined;
-        const origin = dispatcherRef ? ` (chosen in the UI; the configured default is ${options.dispatcher})` : "";
-        lines.push(dispatcher ? `Dispatcher: ${dispatcher.providerID}/${dispatcher.id}${dispatcher.variant ? `#${dispatcher.variant}` : ""}${origin}.` : `Dispatcher: not read yet (${effectiveDispatcher()}).`);
+        const resolution = catalog.byKey.size > 0 ? dispatcherResolution() : undefined;
+        const model = resolution?.model;
+        const actual = model ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}` : undefined;
+        if (resolution?.storedUnavailable)
+          lines.push(
+            `Dispatcher: stored ${resolution.storedUnavailable} is unavailable: not in the catalog; ${actual ? `using ${actual} (the configured default)` : `the configured default ${resolution.effective} is unavailable too`}.`,
+          );
+        else if (actual) {
+          const origin = dispatcherRef ? ` (chosen in the UI; the configured default is ${options.dispatcher})` : "";
+          lines.push(`Dispatcher: ${actual}${origin}.`);
+        } else if (resolution) lines.push(`Dispatcher: unavailable: not in the catalog (${resolution.effective}).`);
+        else lines.push(`Dispatcher: not read yet (${effectiveDispatcher()}).`);
       }
       if (dispatcherLast)
         lines.push(
@@ -2664,6 +2797,7 @@ export default Plugin.define({
       if (coolingNow.length > 0) lines.push(`Cooling from rate limits: ${coolingNow.map((item) => `${item.key} (${item.minutes} min left)`).join(", ")}.`);
       if (catalog.warnings.length > 0) lines.push(`Catalog: ${catalog.warnings.join("; ")}.`);
       if (problems.length > 0) lines.push(`Options: ${problems.join("; ")}.`);
+      if (optionWarnings.length > 0) lines.push(`Option warnings: ${optionWarnings.join("; ")}.`);
       return lines.join("\n");
     };
 
@@ -2715,15 +2849,91 @@ export default Plugin.define({
       return completion;
     };
 
+    const waitForRoutingIdle = async (): Promise<void> => {
+      for (;;) {
+        const tasks = [...background.values(), ...(refreshing ? [refreshing] : [])];
+        if (tasks.length > 0) await Promise.allSettled(tasks);
+        const moving = [...states.values()].some((state) => state.moving);
+        if (activeApplies === 0 && !moving && !refreshing && background.size === 0 && pendingBackground.size === 0) return;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+
+    // An explicit, router-scoped reload. The file is parsed before steering is blocked; a bad file changes nothing.
+    // Once a valid snapshot is ready, no old dispatcher answer or model switch can cross the configuration commit.
+    const reloadOptions = (): Promise<string> => {
+      if (reloadInFlight) return reloadInFlight;
+      const task = (async (): Promise<string> => {
+        try {
+          const file = await readOptionsFileResult(ctx.location.directory);
+          if (!file.ok) return `Options reload failed: ${file.error}; the previous options stand.`;
+          const next = normalizeOptions({ ...file.value, ...ctx.options });
+          const postponed = (["tool", "control"] as const).filter((key) => next.options[key] !== options[key]);
+          for (const key of postponed) next.options[key] = options[key];
+          if (postponed.length > 0) next.warnings.push(`${postponed.join(" and ")}: the current tool set stands; a full plugin reload applies the change`);
+
+          reloadPending = true;
+          for (const request of dispatcherRequests) request.abort();
+          await waitForRoutingIdle();
+          configGeneration += 1;
+          options = next.options;
+          problems = [...next.problems];
+          optionWarnings = [...next.warnings];
+          rankMemory.clear();
+          catalogAt = 0;
+          catalog = { ladder: [], byKey: new Map(), candidates: [], missing: [], explicit: false, warnings: [] };
+          baseLadder = [];
+          for (const problem of problems) warnOnce(problem, `ignored ${problem}`);
+          for (const warning of optionWarnings) warnOnce(warning, `options warning: ${warning}`);
+
+          // New work uses the new generation while the catalog is rebuilt; old work has already drained.
+          reloadPending = false;
+          let catalogError = "";
+          if (!paused) {
+            try {
+              await refreshCatalog();
+            } catch (error) {
+              catalogError = ` The options stand, but the catalog refresh failed: ${describe(error)}.`;
+              log(`reload: the catalog refresh failed: ${describe(error)}`);
+            }
+          }
+          for (const state of states.values()) {
+            const key = split(state.applied)[0];
+            state.index = catalog.ladder.findIndex((entry) => entry.key === key);
+          }
+          const text = `Options reloaded.${paused ? " The catalog will be read after resume." : ""}${postponed.length > 0 ? ` ${postponed.join(" and ")} require a full plugin reload; the current tool set stands.` : ""}${catalogError}`;
+          emitChanged("reload", { text });
+          return text;
+        } finally {
+          reloadPending = false;
+        }
+      })();
+      reloadInFlight = task;
+      void task.then(
+        () => {
+          if (reloadInFlight === task) reloadInFlight = undefined;
+        },
+        () => {
+          if (reloadInFlight === task) reloadInFlight = undefined;
+        },
+      );
+      return task;
+    };
+
     // Explicit user engagement. Adoption and the initial route share the dispatcher queue; a second auto call
     // waits for the same whole operation instead of producing a second dispatcher request.
     const autoInFlight = new Map<string, Promise<AutoResult>>();
     const engageAuto = async (sessionID: string): Promise<AutoResult> => {
       if (sessionID === "") return { text: "There is no active session to route.", switched: false, ok: false };
+      if (reloadPending) return { text: "The router options are being reloaded. Try auto again after the reload.", switched: false, ok: false };
       if (paused) return { text: "The router is paused. Resume it first, then call /router auto again.", switched: false, ok: false };
       if (options.observe) return { text: "Observation mode never engages steering; auto is unavailable.", switched: false, ok: false };
       let refusal: string | undefined;
       await scheduleBackground(`dispatcher:${sessionID}`, async () => {
+        if (reloadPending) {
+          refusal = "The router options changed while auto was waiting. Try auto again after the reload.";
+          return;
+        }
         if (paused) {
           refusal = "The router is paused. Resume it first, then call /router auto again.";
           return;
@@ -3122,6 +3332,7 @@ export default Plugin.define({
     // one logic with the router_control tool, two doors into it. The change notices start flowing from here.
     const rpcRegistration = await ctx.rpc.register(ROUTER_RPC, {
       status: async ({ sessionID }) => ({ text: await status(sessionID ?? "", true) }),
+      reload: async () => ({ text: await reloadOptions() }),
       line: async ({ sessionID }) => ({ text: await line(sessionID ?? ""), paused }),
       pause: async () => ({ text: await setPausedReply(true) }),
       resume: async () => ({ text: await setPausedReply(false) }),
@@ -3150,6 +3361,11 @@ export default Plugin.define({
           choices: dispatcherChoices(),
         };
       },
+      dispatcherReset: async () => ({
+        text: await setDispatcherRef(undefined),
+        current: effectiveDispatcher(),
+        choices: dispatcherChoices(),
+      }),
       models: async () => {
         if (!paused) await ensureCatalog().catch(() => undefined);
         return modelsView();
@@ -3188,6 +3404,8 @@ export default Plugin.define({
                   "The price is two full steps that re-read the context, plus a cold step when the model changes. " +
                   "direction=up: the task is harder than it looked (an architectural decision, an unfamiliar domain, a security review, concurrency; tests or the build keep failing after your fixes). " +
                   "direction=down: only routine is left (mechanical edits, renames, formatting, short answers). " +
+                  "One failed command or a long file to read is not yet a pattern: call up on a repeated sign, not on the first surprise. " +
+                  "Do not escalate when only routine wrap-up is left; a late switch wastes the re-read it costs. " +
                   "reason: one concrete sign of difficulty, required for up and down. Takes effect from your next step. " +
                   "After a reply about the switch limit or the cooldown, do not call this tool again in this turn. " +
                   "A reply about the neighbors' context windows means the step up needs a smaller context: the router has queued a compaction, or asks you to suggest /compact to the user — either way, do not call this tool again in this turn. " +
@@ -3263,6 +3481,7 @@ export {
   coolMs,
   covers,
   estimateTokens,
+  fallbackDecision,
   fallbackIndex,
   fingerprint,
   formatContext,

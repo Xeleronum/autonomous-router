@@ -12,7 +12,7 @@ import { ROUTER_RPC } from "./bridge.ts";
 import type { BoxRenderable, RGBA } from "@opentui/core";
 
 type RouterCommand =
-  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "dispatcher" }
+  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "auto" | "dispatcher" }
   | { action: "setDispatcher"; ref: string };
 
 /** Parse slash-command arguments without changing the case of a model reference. */
@@ -24,6 +24,7 @@ export function parseRouterCommand(input: string | undefined): RouterCommand {
   if (command === "status") return { action: "status" };
   if (command === "pause") return { action: "pause" };
   if (command === "resume") return { action: "resume" };
+  if (command === "auto") return { action: "auto" };
   if (command === "dispatcher") return { action: "dispatcher" };
   const dispatcher = /^dispatcher\s+(.+)$/i.exec(arg);
   if (dispatcher) return { action: "setDispatcher", ref: dispatcher[1].trim() };
@@ -117,10 +118,30 @@ export default Plugin.define({
         fail(action);
       }
     };
+    const activeSessionID = (): string | undefined => {
+      const tab = ctx.ui.tabs.list().find((item) => item.active);
+      if (tab) return tab.sessionID;
+      const route = ctx.ui.router.current();
+      return route.type === "session" ? route.sessionID : undefined;
+    };
+    const runAuto = async (): Promise<void> => {
+      const sessionID = activeSessionID();
+      if (!sessionID) {
+        ctx.ui.toast.show({ message: "Open a session before calling /router auto.", variant: "error" });
+        return;
+      }
+      try {
+        const reply = await router.auto({ sessionID }, rpcOptions);
+        // A real switch already carries its own changed-event toast; do not show the same fact twice.
+        if (!reply.switched) ctx.ui.toast.show({ message: reply.text, variant: reply.ok ? "success" : "error" });
+      } catch {
+        fail("auto");
+      }
+    };
     const showStatus = async (): Promise<void> => {
       try {
         // The dialog is the human view: the session of the active tab, if any, and the project around it.
-        const sessionID = ctx.ui.tabs.list().find((tab) => tab.active)?.sessionID;
+        const sessionID = activeSessionID();
         const { text } = await router.status(sessionID ? { sessionID } : {}, rpcOptions);
         await ctx.ui.dialog.alert({ title: "autonomous-router", message: text.replace(/^autonomous-router /, "") });
       } catch {
@@ -146,18 +167,20 @@ export default Plugin.define({
       } catch {
         // The state is only a label; the actions speak for themselves.
       }
-      const picked = await ctx.ui.dialog.select<"models" | "status" | "pause" | "resume" | "dispatcher">({
+      const picked = await ctx.ui.dialog.select<"models" | "status" | "pause" | "resume" | "auto" | "dispatcher">({
         title: "Router",
         placeholder: "What to do with the steering",
         options: [
           { title: "Models", value: "models", description: "switch them on and off, reorder the priority" },
           { title: "Status", value: "status", description: "show the router's current state" },
+          { title: "Auto-route this session", value: "auto", description: "engage automatic routing and ask the dispatcher now" },
           { title: paused ? "Resume steering" : "Pause steering", value: paused ? "resume" : "pause" },
           { title: "Choose the dispatcher", value: "dispatcher", description: "the model that evaluates the task and ranks the ladder" },
         ],
       });
       if (picked === "models") return manageModels();
       if (picked === "status") return showStatus();
+      if (picked === "auto") return runAuto();
       if (picked === "pause" || picked === "resume") return toggle(picked);
       if (picked === "dispatcher") return chooseDispatcher();
     };
@@ -376,11 +399,12 @@ export default Plugin.define({
       commands: [
         { id: "router.pause", title: "Router: pause steering", group: "Router", palette: true, bind: false, run: () => toggle("pause") },
         { id: "router.resume", title: "Router: resume steering", group: "Router", palette: true, bind: false, run: () => toggle("resume") },
+        { id: "router.auto", title: "Router: auto-route this session", group: "Router", palette: true, bind: false, run: () => runAuto() },
         { id: "router.dispatcher", title: "Router: choose the dispatcher", group: "Router", palette: true, bind: false, run: () => chooseDispatcher() },
         {
           id: "router",
           title: "Router: open the menu",
-          description: "Models, status, pause or resume the steering, choose the dispatcher.",
+          description: "Models, status, auto-route this session, pause or resume the steering, choose the dispatcher.",
           group: "Router",
           palette: true,
           bind: false,
@@ -392,6 +416,7 @@ export default Plugin.define({
             if (command.action === "modelsReset") return resetModels();
             if (command.action === "status") return showStatus();
             if (command.action === "pause" || command.action === "resume") return toggle(command.action);
+            if (command.action === "auto") return runAuto();
             if (command.action === "dispatcher") return chooseDispatcher();
             if (command.action === "setDispatcher") return applyDispatcher(command.ref);
             return showMenu();

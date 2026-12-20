@@ -9,6 +9,7 @@ test("router commands match case-insensitively", () => {
   assert.deepEqual(parseRouterCommand("StAtUs"), { action: "status" });
   assert.deepEqual(parseRouterCommand("PAUSE"), { action: "pause" });
   assert.deepEqual(parseRouterCommand("ReSuMe"), { action: "resume" });
+  assert.deepEqual(parseRouterCommand("AuTo"), { action: "auto" });
   assert.deepEqual(parseRouterCommand("DISPATCHER"), { action: "dispatcher" });
 });
 

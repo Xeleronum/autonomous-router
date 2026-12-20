@@ -45,6 +45,11 @@ export const ROUTER_RPC = Rpc.define({
       input: Schema.toStandardSchemaV1(Schema.Struct({})),
       output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String })),
     },
+    auto: {
+      // Engage the active session on its current model, then ask for an immediate route.
+      input: Schema.toStandardSchemaV1(Schema.Struct({ sessionID: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String, switched: Schema.Boolean, ok: Schema.Boolean })),
+    },
     dispatcher: {
       // Without `ref` — the current choice with the picker's options; with it — the change itself.
       input: Schema.toStandardSchemaV1(Schema.Struct({ ref: Schema.optional(Schema.String) })),

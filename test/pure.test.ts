@@ -6,8 +6,11 @@ import {
   buildCatalog,
   coolMs,
   covers,
+  compactCostThreshold,
   estimateTokens,
   fallbackIndex,
+  fingerprint,
+  formatContext,
   hashKeys,
   isPermutation,
   isRateLimit,
@@ -16,15 +19,19 @@ import {
   mediaKinds,
   mimeKinds,
   nearestRung,
+  needsCostCompaction,
   normalizeOptions,
+  parseCompactChoice,
   parseDecision,
   parseRanking,
+  parseRoutingBrief,
   parseRef,
   positionOf,
   readRecord,
   sanitizeBriefing,
   sanitizeIdList,
   sanitizeNote,
+  sanitizeRoutingBrief,
   snapToCapable,
   snapToUsable,
   split,
@@ -32,6 +39,7 @@ import {
   withOverride,
 } from "../.opencode/plugins/autonomous-router/server.ts";
 import { catalogModel, type ModelSpec } from "./harness.ts";
+import type { ContextMessage } from "../.opencode/plugins/autonomous-router/server.ts";
 
 type Model = Parameters<typeof buildCatalog>[0][number];
 const model = (spec: ModelSpec): Model => catalogModel(spec) as unknown as Model;
@@ -419,6 +427,7 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
     maxSwitchesPerTurn: 99,
     escalate: false,
     observe: true,
+    explicitModel: "learn",
     unknown: 1,
   });
   assert.deepEqual(options.tiers, { fast: "test/tiny", balanced: "test/mid", deep: "test/big" });
@@ -429,6 +438,7 @@ test("normalizeOptions reports bad values and keeps the defaults", () => {
   assert.equal(options.maxSwitchesPerTurn, 2);
   assert.deepEqual(problems.sort(), [
     "cooldownMs: expected a number from 0 to 3600000",
+    'option "explicitModel" was removed: new sessions are routed regardless of their starting model',
     'unknown option "escalate"',
     'unknown option "unknown"',
     "maxSwitchesPerTurn: expected a number from 0 to 20",
@@ -541,4 +551,73 @@ test("readRecord drops a damaged record", () => {
   assert.equal(readRecord({ ...full, outcome: "succeeded" })?.outcome, "succeeded");
   assert.equal(readRecord({ ...full, outcome: "weird" })?.outcome, undefined);
   assert.equal(readRecord("nope"), undefined);
+});
+
+test("rolling routing answers parse a brief and an adaptive compaction choice", () => {
+  const text = JSON.stringify({ brief: "Goal: migrate the parser\n\nTests: the old suite passes", model: 0, level: "low", compact: "target" });
+  assert.equal(parseRoutingBrief(text), "Goal: migrate the parser\n\nTests: the old suite passes");
+  assert.equal(parseCompactChoice(text), "target");
+  assert.equal(parseCompactChoice('{"model":0,"level":"low"}'), "current");
+  assert.equal(parseCompactChoice('{"model":0,"level":"low","compact":"elsewhere"}'), undefined);
+  assert.equal(parseRoutingBrief('{"model":0,"level":"low"}'), undefined);
+  assert.equal(parseRoutingBrief('{"brief":"tiny","model":0,"level":"low"}'), undefined);
+});
+
+test("sanitizeRoutingBrief preserves lines, drops controls and bounds the result", () => {
+  assert.equal(sanitizeRoutingBrief("  Goal: keep this line  \r\nNext\tline\u0007  "), "Goal: keep this line\nNext\tline");
+  assert.equal(sanitizeRoutingBrief("x".repeat(9000)).length, 8000);
+});
+
+test("the cost gate uses the smaller window, an absolute cap and an up-only model hop", () => {
+  const options = { compactCostTokens: 50_000, compactCostWindow: 0.5 };
+  assert.equal(compactCostThreshold(200_000, 300_000, options), 50_000);
+  assert.equal(compactCostThreshold(80_000, 100_000, options), 40_000);
+  assert.equal(compactCostThreshold(40_000, 200_000, options), 30_000);
+  assert.equal(compactCostThreshold(0, 0, options), 50_000);
+  assert.equal(needsCostCompaction(49_999, 0, 1, 200_000, 200_000, options), false);
+  assert.equal(needsCostCompaction(50_000, 0, 1, 200_000, 200_000, options), true);
+  assert.equal(needsCostCompaction(50_000, 1, 1, 200_000, 200_000, options), false, "a same-model effort change is not a model hop");
+  assert.equal(needsCostCompaction(50_000, 1, 0, 200_000, 200_000, options), false, "a downswitch needs no cost compaction");
+});
+
+test("formatContext preserves the late task and tool output but not inline base64", () => {
+  const lateTask = `Implement the transactional outbox. ${"Detail. ".repeat(350)}END_OF_LATE_TASK`;
+  const toolOutput = `tool-start ${"result ".repeat(400)} END_OF_TOOL_OUTPUT`;
+  const messages: ContextMessage[] = [
+    { id: "m1", type: "user", text: "Hello", time: { created: 1 } },
+    {
+      id: "m2",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "test", id: "tiny", variant: "low" },
+      time: { created: 2 },
+      content: [{ type: "tool", id: "call1", name: "read", time: { created: 3 }, state: { status: "completed", input: { path: "a.ts" }, content: [{ type: "text", text: toolOutput }] } }],
+    },
+    {
+      id: "m3",
+      type: "user",
+      text: lateTask,
+      time: { created: 4 },
+      files: [{ data: "DO_NOT_SEND_BASE64", mime: "image/png", source: { type: "inline" }, name: "requirements.png" }],
+    },
+    {
+      id: "m4",
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: lateTask,
+      native: { messages: [{ role: "user", content: "native replacement marker" }] },
+      time: { created: 5 },
+    },
+  ];
+  const text = formatContext(messages);
+  assert.ok(text.indexOf("Hello") < text.indexOf("END_OF_LATE_TASK"), "message order survives");
+  assert.match(text, /END_OF_TOOL_OUTPUT/);
+  assert.match(text, /END_OF_LATE_TASK/);
+  assert.match(text, /requirements\.png, image\/png/);
+  assert.doesNotMatch(text, /DO_NOT_SEND_BASE64/);
+  assert.match(text, /Provider-native replacement data \(JSON, not ordinary dialogue\)/);
+  assert.match(text, /native replacement marker/);
+  assert.equal(fingerprint(messages[0]), fingerprint(messages[0]));
+  assert.notEqual(fingerprint(messages[0]), fingerprint(messages[2]));
 });

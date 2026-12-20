@@ -2,6 +2,7 @@
 // unchanged. The single cast at the bottom exists because a real Context has a dozen more domains the router
 // never touches.
 import type { Plugin } from "@opencode/plugin";
+import type { ContextMessage } from "../.opencode/plugins/autonomous-router/server.ts";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,6 +29,7 @@ export interface SessionSpec {
   agent?: string;
   model?: { providerID: string; id: string; variant?: string };
   busy?: number;
+  idle?: number;
   outcome?: string;
 }
 
@@ -66,6 +68,8 @@ interface HarnessConfig {
 /** What an rpc handler of the plugin answers: always a text, sometimes the picker's or menu's extras. */
 export interface RpcReply {
   text: string;
+  switched?: boolean;
+  ok?: boolean;
   current?: string;
   paused?: boolean;
   active?: ModelRowReply[];
@@ -91,6 +95,15 @@ export interface Harness {
   sessions: Map<string, Record<string, unknown>>;
   storage: Map<string, unknown>;
   sessionHooks: Map<string, Array<(event: never) => Promise<void> | void>>;
+  contexts: Map<string, ContextMessage[]>;
+  contextCalls: string[];
+  contextGate?: Promise<void>;
+  routeWriteGate?: Promise<void>;
+  routeWriteGateApplied?: string;
+  releaseWriteGate?: Promise<void>;
+  releaseWriteStarted: boolean;
+  failNextContext: boolean;
+  failNextCompact: boolean;
   toolHooks: Map<string, Array<(event: never) => Promise<void> | void>>;
   tools: Map<string, { execute: (input: Record<string, string>, context: { sessionID: string }) => Promise<Record<string, unknown>> }>;
   /** The rpc definitions the plugin registered, by id, with their handlers. */
@@ -98,6 +111,8 @@ export interface Harness {
   /** Every rpc event the plugin emitted, in order. */
   rpcEmitted: Array<{ id: string; name: string; data: Record<string, unknown> }>;
   switched: Array<{ sessionID: string; model: { providerID: string; id: string; variant?: string } }>;
+  /** Shared order of host model switches and compaction queue calls. */
+  operations: Array<{ type: "switch" | "compact"; sessionID: string }>;
   /** Every `session.compact` call, in order. */
   compacted: Array<{ sessionID: string; delivery?: string }>;
   generateCalls: GenerateCall[];
@@ -106,6 +121,7 @@ export interface Harness {
   /** When set, the next `storage.set` rejects once, like a locked database would. */
   failNextSet: boolean;
   addSession(spec: SessionSpec): Record<string, unknown>;
+  setContext(sessionID: string, messages: readonly ContextMessage[]): void;
   ctx(): Plugin.Context;
   firePrompt(sessionID: string, text: string, files?: ReadonlyArray<{ uri: string; name?: string }>, skills?: ReadonlyArray<{ id: string }>): Promise<void>;
   fireContext(sessionID: string, messages: unknown, system?: Array<{ type: "text"; text: string }>, tools?: Record<string, unknown>): Promise<void>;
@@ -121,11 +137,15 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
   const sessions = new Map<string, Record<string, unknown>>();
   const storage = new Map<string, unknown>();
   const sessionHooks = new Map<string, Array<(event: never) => Promise<void> | void>>();
+  const contexts = new Map<string, ContextMessage[]>();
+  const contextCalls: string[] = [];
+  let messageSequence = 0;
   const toolHooks = new Map<string, Array<(event: never) => Promise<void> | void>>();
   const tools = new Map<string, { execute: (input: Record<string, string>, context: { sessionID: string }) => Promise<Record<string, unknown>> }>();
   const rpcs: Harness["rpcs"] = new Map();
   const rpcEmitted: Harness["rpcEmitted"] = [];
   const switched: Array<{ sessionID: string; model: { providerID: string; id: string; variant?: string } }> = [];
+  const operations: Array<{ type: "switch" | "compact"; sessionID: string }> = [];
   const compacted: Array<{ sessionID: string; delivery?: string }> = [];
   const generateCalls: GenerateCall[] = [];
   const events: Array<{ type: string; data: Record<string, unknown> }> = [];
@@ -142,16 +162,22 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
     sessions,
     storage,
     sessionHooks,
+    contexts,
+    contextCalls,
+    failNextContext: false,
+    failNextCompact: false,
     toolHooks,
     tools,
     rpcs,
     rpcEmitted,
     switched,
+    operations,
     compacted,
     generateCalls,
     events,
     models,
     failNextSet: false,
+    releaseWriteStarted: false,
     addSession(spec) {
       const info: Record<string, unknown> = {
         id: spec.id,
@@ -164,10 +190,13 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
         cost: 0,
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         ...(spec.outcome === undefined ? {} : { outcome: spec.outcome }),
-        time: { created: 1, updated: 1, ...(spec.busy === undefined ? {} : { busy: spec.busy }) },
+        time: { created: 1, updated: 1, ...(spec.busy === undefined ? {} : { busy: spec.busy }), ...(spec.idle === undefined ? {} : { idle: spec.idle }) },
       };
       sessions.set(spec.id, info);
       return info;
+    },
+    setContext(sessionID, messages) {
+      contexts.set(sessionID, [...messages]);
     },
     ctx() {
       const ctx: Record<string, unknown> = {
@@ -187,11 +216,26 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
           get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
           switchModel: async ({ sessionID, model }: { sessionID: string; model: { providerID: string; id: string; variant?: string } }) => {
             switched.push({ sessionID, model });
+            operations.push({ type: "switch", sessionID });
             const info = sessions.get(sessionID);
             if (info) info.model = model;
           },
+          context: async ({ sessionID }: { sessionID: string }) => {
+            contextCalls.push(sessionID);
+            if (harness.failNextContext) {
+              harness.failNextContext = false;
+              throw new Error("context unavailable");
+            }
+            await harness.contextGate;
+            return [...(contexts.get(sessionID) ?? [])];
+          },
           compact: async ({ sessionID, delivery }: { sessionID: string; delivery?: string }) => {
             compacted.push({ sessionID, ...(delivery === undefined ? {} : { delivery }) });
+            operations.push({ type: "compact", sessionID });
+            if (harness.failNextCompact) {
+              harness.failNextCompact = false;
+              throw new Error("compaction queue unavailable");
+            }
             return { id: `c${compacted.length}` };
           },
           hook: async (name: string, callback: (event: never) => Promise<void> | void) => {
@@ -208,6 +252,12 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
               harness.failNextSet = false;
               throw new Error("database is locked");
             }
+            if (key.startsWith("released:") && harness.releaseWriteGate) {
+              harness.releaseWriteStarted = true;
+              await harness.releaseWriteGate;
+            }
+            const applied = typeof value === "object" && value !== null && "applied" in value ? value.applied : undefined;
+            if (key.startsWith("route:") && applied !== undefined && applied === harness.routeWriteGateApplied) await harness.routeWriteGate;
             storage.set(key, value);
           },
           remove: async (key: string) => {
@@ -298,11 +348,16 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
       return ctx as unknown as Plugin.Context;
     },
     async firePrompt(sessionID, text, files, skills) {
+      const id = `m${++messageSequence}`;
+      const stored: ContextMessage = { id, type: "user", text, time: { created: messageSequence } };
+      contexts.set(sessionID, [...(contexts.get(sessionID) ?? []), stored]);
       const hooks = sessionHooks.get("prompt") ?? [];
-      for (const hook of hooks) await hook({ sessionID, messageID: "m1", prompt: { text, files, skills }, delivery: "queue" } as never);
+      for (const hook of hooks) await hook({ sessionID, messageID: id, prompt: { text, files, skills }, delivery: "queue" } as never);
       wake();
     },
     async fireContext(sessionID, messages, system = [], tools = {}) {
+      const info = sessions.get(sessionID);
+      if (info) info.agent = "build";
       const hooks = sessionHooks.get("context") ?? [];
       for (const hook of hooks) {
         await hook({ sessionID, agent: "build", model: { providerID: "test", id: "tiny" }, messages, tools, system } as never);

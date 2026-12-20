@@ -1,0 +1,168 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Xeleronum/autonomous-router/main/autonomous-router.schema.json",
+  "title": "autonomous-router options",
+  "description": "Settings of the autonomous-router OpenCode plugin. Read from .opencode/autonomous-router.json; for the directory plugin form the options in the OpenCode configuration win per key.",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "modelRef": {
+      "type": "string",
+      "pattern": "^[^/\\s#]+/[^#\\s]+$",
+      "description": "A model reference: \"providerID/modelID\"."
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Editor helper: a URL or a relative path to this schema, consumed by the editor. The plugin does not know this key and reports it once as an ignored unknown option."
+    },
+    "ladder": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/modelRef" },
+      "minItems": 1,
+      "description": "The whole model order, cheap to capable. Takes precedence over \"tiers\" and the dispatcher's ranking — the dispatcher does not rank while this stands. A per-project arrangement made in the models UI wins over this value until \"/router models reset\"."
+    },
+    "tiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "fast": { "$ref": "#/definitions/modelRef" },
+        "balanced": { "$ref": "#/definitions/modelRef" },
+        "deep": { "$ref": "#/definitions/modelRef" }
+      },
+      "description": "Legacy explicit order of three slots, cheap to capable. Kept for compatibility; \"ladder\" wins when both are set."
+    },
+    "pool": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/modelRef" },
+      "minItems": 1,
+      "description": "Allow only these models; the order among them is left to the ranking."
+    },
+    "notes": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[^/\\s#]+/[^#\\s]+$" },
+      "additionalProperties": { "type": "string", "maxLength": 120 },
+      "maxProperties": 30,
+      "description": "One short line per model — a user hint for the ranking and the dispatcher."
+    },
+    "dispatcher": {
+      "anyOf": [
+        { "const": "cheapest" },
+        { "const": "free" },
+        { "$ref": "#/definitions/modelRef" }
+      ],
+      "default": "cheapest",
+      "description": "Who judges the task: \"cheapest\" (the cheapest ladder model), \"free\" (a free model) or an explicit model. A per-project override chosen via \"/router dispatcher\" wins over this value."
+    },
+    "dispatcherLevel": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "default": "high",
+      "description": "The explicit effort of the auxiliary dispatcher calls, resolved to the nearest effort variant of the actual dispatcher model; a fixed-effort model gets no variant."
+    },
+    "llmDispatcher": {
+      "type": "boolean",
+      "default": true,
+      "description": "false — never ask the dispatcher; sessions start at the cheapest end of the ladder."
+    },
+    "dispatcherTimeoutMs": {
+      "type": "number",
+      "minimum": 100,
+      "maximum": 120000,
+      "default": 60000,
+      "description": "How long to wait for a dispatcher answer, ms. No answer at the initial route: start at the cheapest; at a re-route: no model change."
+    },
+    "maxSwitchesPerTurn": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 20,
+      "default": 2,
+      "description": "At most this many switches per turn (an execution)."
+    },
+    "cooldownMs": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 3600000,
+      "default": 120000,
+      "description": "Pause between switches, ms, counted from the first switch of the session."
+    },
+    "tool": {
+      "type": "boolean",
+      "default": true,
+      "description": "Register adjust_cognition — the model-facing tool for in-session self-regulation."
+    },
+    "control": {
+      "type": "boolean",
+      "default": true,
+      "description": "Register router_control — the human-facing tool: status, pause, resume."
+    },
+    "routeChildren": {
+      "type": "boolean",
+      "default": false,
+      "description": "false — child sessions and forks are not routed; true — route them on their own counters."
+    },
+    "observe": {
+      "type": "boolean",
+      "default": false,
+      "description": "Watch only: decisions and steps are logged, nothing is switched."
+    },
+    "notices": {
+      "type": "boolean",
+      "default": true,
+      "description": "A hint line in the first turn of a session: why it is not routed, or that its model cooled after a rate limit."
+    },
+    "reroute": {
+      "type": "boolean",
+      "default": true,
+      "description": "Re-ask the dispatcher after every execution and at the anchors (a compaction, an agent switch). false — the post-execution call is compression-only."
+    },
+    "briefing": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keep the dispatcher's bounded rolling routing state (up to 8000 characters), updated with each execution. false — routing-only calls on the full active context."
+    },
+    "memoryLimit": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100000,
+      "default": 200,
+      "description": "How many past-session memory records to keep; 0 turns the memory off."
+    },
+    "rateLimitFallback": {
+      "type": "boolean",
+      "default": true,
+      "description": "On a 429 mark the model cooling account-wide and step its sessions down the ladder at once."
+    },
+    "compactHandoff": {
+      "type": "boolean",
+      "default": true,
+      "description": "On a window-blocked up, queue a compaction and re-decide the route at the anchor. false — keep the current model and advise /compact."
+    },
+    "compactCost": {
+      "type": "boolean",
+      "default": true,
+      "description": "Compact before a heavy upswitch. false — make a warned direct switch."
+    },
+    "compactCostTokens": {
+      "type": "number",
+      "minimum": 30000,
+      "maximum": 10000000,
+      "default": 50000,
+      "description": "Absolute estimated message-token ceiling of the cost gate. The threshold is min(compactCostTokens, ceil(compactCostWindow * smaller known window)); the gate opens at messageTokens >= max(30000, threshold)."
+    },
+    "compactCostWindow": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 1,
+      "default": 0.5,
+      "description": "Share of the smaller known current/target context window used by the cost gate; without known windows the absolute compactCostTokens applies."
+    },
+    "explicitModel": {
+      "type": "string",
+      "deprecated": true,
+      "description": "Removed: new sessions are routed regardless of their starting model. A set value is reported and ignored."
+    }
+  }
+}

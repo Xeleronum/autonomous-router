@@ -6,8 +6,12 @@ import {
   buildCatalog,
   coolMs,
   covers,
+  compactCostThreshold,
   estimateTokens,
+  fallbackDecision,
   fallbackIndex,
+  fingerprint,
+  formatContext,
   hashKeys,
   isPermutation,
   isRateLimit,
@@ -16,21 +20,27 @@ import {
   mediaKinds,
   mimeKinds,
   nearestRung,
+  needsCostCompaction,
   normalizeOptions,
+  parseCompactChoice,
   parseDecision,
   parseRanking,
+  parseRoutingBrief,
   parseRef,
   positionOf,
   readRecord,
   sanitizeBriefing,
   sanitizeIdList,
   sanitizeNote,
+  sanitizeRoutingBrief,
   snapToCapable,
+  snapToUsable,
   split,
   stepPosition,
   withOverride,
 } from "../.opencode/plugins/autonomous-router/server.ts";
 import { catalogModel, type ModelSpec } from "./harness.ts";
+import type { ContextMessage } from "../.opencode/plugins/autonomous-router/server.ts";
 
 type Model = Parameters<typeof buildCatalog>[0][number];
 const model = (spec: ModelSpec): Model => catalogModel(spec) as unknown as Model;
@@ -147,6 +157,41 @@ test("stepPosition: effort first, the neighbor only past the edge", () => {
   assert.equal(stepPosition(ladder, at(last, "high"), "up", 0).moved?.index, last);
 });
 
+test("stepPosition preserves an exact variant across models when possible", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "one", input: 1, output: 2, variants: ["low", "high", "max"] }),
+      model({ id: "two", input: 2, output: 4, variants: ["low", "high", "max"] }),
+      model({ id: "three", input: 3, output: 6, variants: ["low", "high"] }),
+    ],
+    noConfig,
+  ).ladder;
+  const top = (index: number) => positionOf(ladder, index, "high", "max");
+  const same = stepPosition(ladder, top(0), "up", 0).moved;
+  assert.equal(same?.index, 1);
+  assert.equal(same?.rung?.id, "max", "max stays max when the neighbor has it");
+  const fallback = stepPosition(ladder, top(1), "up", 0).moved;
+  assert.equal(fallback?.index, 2);
+  assert.equal(fallback?.rung?.id, "high", "otherwise the nearest existing rung decides");
+});
+
+test("stepPosition uses the scale position of an applied variant missing from the fresh catalog", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "one", input: 1, output: 2, variants: ["low", "high"] }),
+      model({ id: "two", input: 2, output: 4, variants: ["low", "high", "max"] }),
+    ],
+    noConfig,
+  ).ladder;
+  const vanished = { index: 0, rung: { id: "max", level: "high" as const }, level: "high" as const };
+  const up = stepPosition(ladder, vanished, "up", 0).moved;
+  assert.equal(up?.index, 1);
+  assert.equal(up?.rung?.id, "max", "the exact id survives on the neighbor that still lists it");
+  const down = stepPosition(ladder, vanished, "down", 0).moved;
+  assert.equal(down?.index, 0);
+  assert.equal(down?.rung?.id, "high", "down uses the nearest lower rung still listed on the current model");
+});
+
 test("stepPosition skips a neighbor whose window is too narrow", () => {
   const catalog = buildCatalog(paid, noConfig);
   const ladder = catalog.ladder;
@@ -175,6 +220,15 @@ test("stepPosition walks past cooling neighbors and reports when everything is c
   // reported only when a narrow open model stopped the walk last.
   const bothKinds = stepPosition(ladder, positionOf(ladder, midIndex, "low"), "down", 500_000, new Set([ladder[midIndex - 1].key]));
   assert.deepEqual(bothKinds, { moved: undefined, reason: "context" });
+});
+
+test("fallbackDecision keeps the configured level and clamps to the current ladder", () => {
+  const catalog = buildCatalog(paid, noConfig);
+  assert.deepEqual(fallbackDecision(catalog.ladder, { fallbackPlace: 1, fallbackLevel: "high" }), { model: 1, level: "high" });
+  assert.deepEqual(fallbackDecision(catalog.ladder, { fallbackPlace: 99, fallbackLevel: "medium" }), {
+    model: catalog.ladder.length - 1,
+    level: "medium",
+  });
 });
 
 test("fallbackIndex: the first open place strictly below", () => {
@@ -233,6 +287,25 @@ test("covers and snapToCapable: media is a hard gate with an unknown pass", () =
   assert.equal(snapToCapable(ladder, 2, new Set()), 2, "no needs — no snap");
 });
 
+test("snapToUsable combines cooling, media and context, with a directed repair fallback", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "cheap", input: 1, output: 2 }),
+      model({ id: "see", input: 2, output: 4, inputs: ["text", "image"] }),
+      model({ id: "narrow-see", input: 3, output: 6, inputs: ["text", "image"], context: 8_000 }),
+      model({ id: "top", input: 4, output: 8 }),
+    ],
+    noConfig,
+  ).ladder;
+  const image = new Set(["image"]);
+  assert.equal(snapToUsable(ladder, 0, image), 1, "the first capable model above wins");
+  assert.equal(snapToUsable(ladder, 0, image, new Set(["test/see"])), 2, "the cooling capable model is skipped");
+  assert.equal(snapToUsable(ladder, 0, image, new Set(["test/see"]), 10_000), undefined, "the remaining image model is too narrow");
+  assert.equal(snapToUsable(ladder, 2, new Set(), new Set(["test/narrow-see"]), 0, "down"), 1, "repair walks below first");
+  assert.equal(snapToUsable(ladder, 2, new Set(), new Set(["test/narrow-see"]), 0, "up"), 3, "the dispatcher's snap walks above first");
+  assert.equal(snapToUsable(ladder, 0, new Set(), new Set(ladder.map((item) => item.key))), undefined, "all cooling is not a route");
+});
+
 test("stepPosition and fallbackIndex step past models the media does not fit", () => {
   const ladder = buildCatalog(mediaPaid, noConfig).ladder;
   const visionIndex = ladder.findIndex((item) => item.id === "vision");
@@ -288,15 +361,31 @@ test("isRateLimit and coolMs read the provider's refusal", () => {
 });
 
 test("parseDecision accepts only a place on the ladder and a level", () => {
-  assert.deepEqual(parseDecision('sure! {"model":2,"level":"high"} thanks', 5), { model: 2, level: "high" });
-  assert.deepEqual(parseDecision('{"model":0,"level":"low"}', 1), { model: 0, level: "low" });
-  assert.equal(parseDecision('{"model":5,"level":"high"}', 5), undefined, "the place must exist");
-  assert.equal(parseDecision('{"model":1.5,"level":"high"}', 5), undefined);
-  assert.equal(parseDecision('{"model":-1,"level":"high"}', 5), undefined);
-  assert.equal(parseDecision('{"tier":"deep","level":"high"}', 5), undefined, "the old three-word shape is gone");
-  assert.equal(parseDecision('{"model":2}', 5), undefined);
-  assert.equal(parseDecision("no json here", 5), undefined);
-  assert.equal(parseDecision('{"model":2,"level":"high"', 5), undefined);
+  const ladder = buildCatalog(paid, noConfig).ladder;
+  assert.deepEqual(parseDecision('sure! {"model":2,"level":"high"} thanks', ladder), { model: 2, level: "high" });
+  assert.deepEqual(parseDecision('{"model":0,"level":"low"}', ladder), { model: 0, level: "low" });
+  assert.equal(parseDecision('{"model":5,"level":"high"}', ladder), undefined, "the place must exist");
+  assert.equal(parseDecision('{"model":1.5,"level":"high"}', ladder), undefined);
+  assert.equal(parseDecision('{"model":-1,"level":"high"}', ladder), undefined);
+  assert.equal(parseDecision('{"tier":"deep","level":"high"}', ladder), undefined, "the old three-word shape is gone");
+  assert.equal(parseDecision('{"model":2}', ladder), undefined);
+  assert.equal(parseDecision("no json here", ladder), undefined);
+  assert.equal(parseDecision('{"model":2,"level":"high"', ladder), undefined);
+});
+
+test("parseDecision validates an exact variant against the chosen model", () => {
+  const ladder = buildCatalog(paid, noConfig).ladder;
+  const midIndex = ladder.findIndex((item) => item.id === "mid");
+  const tinyIndex = ladder.findIndex((item) => item.id === "tiny");
+  assert.deepEqual(parseDecision(`{"model":${midIndex},"level":"high","variant":"max"}`, ladder), { model: midIndex, level: "high", variant: "max" });
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":"medium"}`, ladder), undefined, "an absent medium is not repaired");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"medium","variant":"max"}`, ladder), undefined, "the variant and Level must agree");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":"ultra"}`, ladder), undefined, "an unknown id is off-schema");
+  assert.equal(parseDecision(`{"model":${tinyIndex},"level":"high","variant":"max"}`, ladder), undefined, "another model's variant is off-schema");
+  assert.equal(parseDecision(`{"model":${midIndex},"level":"high","variant":3}`, ladder), undefined);
+  assert.equal(positionOf(ladder, midIndex, "high").rung?.id, "high", "Level-only high stays below max");
+  assert.equal(positionOf(ladder, midIndex, "high", "max").rung?.id, "max");
+  assert.equal(positionOf(ladder, tinyIndex, "high", "max").rung?.id, "high", "a selector snap to another model uses its nearest rung");
 });
 
 test("parseRanking and isPermutation take a permutation and nothing else", () => {
@@ -313,10 +402,11 @@ test("parseRanking and isPermutation take a permutation and nothing else", () =>
   assert.equal(isPermutation("nope", keys), false);
 });
 
-test("sanitizeNote: like a briefing, shorter", () => {
-  assert.equal(sanitizeNote("great at quick edits\nand renames"), "great at quick edits and renames");
+test("sanitizeNote: two meaningful lines, bounded and sanitized", () => {
+  assert.equal(sanitizeNote("great at quick edits\nand renames"), "great at quick edits; and renames");
+  assert.equal(sanitizeNote("first\nsecond\nthird"), "first; second");
   assert.equal(sanitizeNote("a\u0000b"), "ab");
-  assert.equal(sanitizeNote("x".repeat(200)), "x".repeat(120));
+  assert.equal(sanitizeNote("x".repeat(300)), "x".repeat(250));
   assert.equal(sanitizeNote("   "), "");
 });
 
@@ -356,30 +446,62 @@ test("parseRef splits at the first slash, keeping slashed model ids", () => {
   assert.equal(parseRef("just-a-name"), undefined);
 });
 
-test("normalizeOptions reports bad values and keeps the defaults", () => {
-  const { options, problems } = normalizeOptions({
+test("normalizeOptions reports bad values, clamps finite ranges and keeps the defaults", () => {
+  const { options, problems, warnings } = normalizeOptions({
     tiers: { fast: "test/tiny", balanced: "test/mid", deep: "test/big" },
     dispatcher: "test/mid",
+    dispatcherLevel: "low",
     cooldownMs: -5,
     maxSwitchesPerTurn: 99,
     escalate: false,
     observe: true,
+    explicitModel: "learn",
     unknown: 1,
   });
   assert.deepEqual(options.tiers, { fast: "test/tiny", balanced: "test/mid", deep: "test/big" });
   assert.equal(options.dispatcher, "test/mid");
+  assert.equal(options.dispatcherLevel, "low");
   assert.equal(options.observe, true);
-  assert.equal(options.cooldownMs, 120_000);
-  assert.equal(options.maxSwitchesPerTurn, 2);
+  assert.equal(options.cooldownMs, 0);
+  assert.equal(options.maxSwitchesPerTurn, 20);
   assert.deepEqual(problems.sort(), [
-    "cooldownMs: expected a number from 0 to 3600000",
+    'option "explicitModel" was removed: new sessions are routed regardless of their starting model',
     'unknown option "escalate"',
     'unknown option "unknown"',
-    "maxSwitchesPerTurn: expected a number from 0 to 20",
+  ].sort());
+  assert.deepEqual(warnings.sort(), [
+    "cooldownMs: -5 is out of range [0, 3600000]; clamped to 0",
+    "maxSwitchesPerTurn: 99 is out of range [0, 20]; clamped to 20",
   ].sort());
   const empty = normalizeOptions({});
   assert.equal(empty.options.dispatcher, "cheapest");
+  assert.equal(empty.options.dispatcherLevel, "high");
   assert.deepEqual(empty.problems, []);
+  assert.deepEqual(empty.warnings, []);
+  const badLevel = normalizeOptions({ dispatcherLevel: "max" });
+  assert.equal(badLevel.options.dispatcherLevel, "high");
+  assert.deepEqual(badLevel.problems, ['dispatcherLevel: expected "low", "medium" or "high"']);
+});
+
+test("normalizeOptions clamps every numeric range but rejects non-finite values", () => {
+  const clamped = normalizeOptions({
+    dispatcherTimeoutMs: 300_000,
+    memoryLimit: -1,
+    compactCostTokens: 1,
+    compactCostWindow: 2,
+  });
+  assert.equal(clamped.options.dispatcherTimeoutMs, 120_000);
+  assert.equal(clamped.options.memoryLimit, 0);
+  assert.equal(clamped.options.compactCostTokens, 30_000);
+  assert.equal(clamped.options.compactCostWindow, 1);
+  assert.deepEqual(clamped.problems, []);
+  assert.equal(clamped.warnings.length, 4);
+  const invalid = normalizeOptions({ dispatcherTimeoutMs: Number.NaN, cooldownMs: Number.POSITIVE_INFINITY, memoryLimit: "many" });
+  assert.equal(invalid.options.dispatcherTimeoutMs, 60_000);
+  assert.equal(invalid.options.cooldownMs, 120_000);
+  assert.equal(invalid.options.memoryLimit, 200);
+  assert.equal(invalid.problems.length, 3);
+  assert.deepEqual(invalid.warnings, []);
 });
 
 test("normalizeOptions reads the ladder, the pool, the notes and the fallback switch", () => {
@@ -391,14 +513,34 @@ test("normalizeOptions reads the ladder, the pool, the notes and the fallback sw
   });
   assert.deepEqual(good.options.ladder, ["test/tiny", "test/mid"]);
   assert.deepEqual(good.options.pool, ["test/tiny", "test/mid"]);
-  assert.deepEqual(good.options.notes, { "test/tiny": "quick edits second line" });
+  assert.deepEqual(good.options.notes, { "test/tiny": "quick edits; second line" });
   assert.equal(good.options.rateLimitFallback, false);
   assert.deepEqual(good.problems, []);
+  assert.deepEqual(good.warnings, []);
+  const clipped = normalizeOptions({ notes: { "test/tiny": "first\nsecond\nthird" } });
+  assert.deepEqual(clipped.options.notes, { "test/tiny": "first; second" });
+  assert.deepEqual(clipped.problems, []);
+  assert.deepEqual(clipped.warnings, ['notes["test/tiny"]: clipped to at most two lines and 250 characters']);
   const bad = normalizeOptions({ ladder: ["test/tiny", "not-a-ref"], notes: { "test/tiny": "fine", "no ref": "x" }, rateLimitFallback: "yes" });
   assert.deepEqual(bad.options.ladder, [], "a partly bad list is dropped whole");
   assert.deepEqual(bad.options.notes, {}, "one bad note drops the whole map");
   assert.equal(bad.options.rateLimitFallback, true);
   assert.equal(bad.problems.length, 3);
+});
+
+test("normalizeOptions validates the initial fallback place and level", () => {
+  const good = normalizeOptions({ fallbackPlace: 1, fallbackLevel: "high" });
+  assert.equal(good.options.fallbackPlace, 1);
+  assert.equal(good.options.fallbackLevel, "high");
+  assert.deepEqual(good.problems, []);
+  assert.deepEqual(normalizeOptions({}).options.fallbackPlace, 0);
+  assert.deepEqual(normalizeOptions({}).options.fallbackLevel, "low");
+  for (const fallbackPlace of [-1, 1.5, Number.NaN, "1"]) {
+    const bad = normalizeOptions({ fallbackPlace });
+    assert.equal(bad.options.fallbackPlace, 0);
+    assert.deepEqual(bad.problems, ["fallbackPlace: expected a non-negative integer"]);
+  }
+  assert.deepEqual(normalizeOptions({ fallbackLevel: "max" }).problems, ['fallbackLevel: expected "low", "medium" or "high"']);
 });
 
 test("normalizeOptions reads the control switch and keeps its default", () => {
@@ -481,4 +623,73 @@ test("readRecord drops a damaged record", () => {
   assert.equal(readRecord({ ...full, outcome: "succeeded" })?.outcome, "succeeded");
   assert.equal(readRecord({ ...full, outcome: "weird" })?.outcome, undefined);
   assert.equal(readRecord("nope"), undefined);
+});
+
+test("rolling routing answers parse a brief and an adaptive compaction choice", () => {
+  const text = JSON.stringify({ brief: "Goal: migrate the parser\n\nTests: the old suite passes", model: 0, level: "low", compact: "target" });
+  assert.equal(parseRoutingBrief(text), "Goal: migrate the parser\n\nTests: the old suite passes");
+  assert.equal(parseCompactChoice(text), "target");
+  assert.equal(parseCompactChoice('{"model":0,"level":"low"}'), "current");
+  assert.equal(parseCompactChoice('{"model":0,"level":"low","compact":"elsewhere"}'), undefined);
+  assert.equal(parseRoutingBrief('{"model":0,"level":"low"}'), undefined);
+  assert.equal(parseRoutingBrief('{"brief":"tiny","model":0,"level":"low"}'), undefined);
+});
+
+test("sanitizeRoutingBrief preserves lines, drops controls and bounds the result", () => {
+  assert.equal(sanitizeRoutingBrief("  Goal: keep this line  \r\nNext\tline\u0007  "), "Goal: keep this line\nNext\tline");
+  assert.equal(sanitizeRoutingBrief("x".repeat(9000)).length, 8000);
+});
+
+test("the cost gate uses the smaller window, an absolute cap and an up-only model hop", () => {
+  const options = { compactCostTokens: 50_000, compactCostWindow: 0.5 };
+  assert.equal(compactCostThreshold(200_000, 300_000, options), 50_000);
+  assert.equal(compactCostThreshold(80_000, 100_000, options), 40_000);
+  assert.equal(compactCostThreshold(40_000, 200_000, options), 30_000);
+  assert.equal(compactCostThreshold(0, 0, options), 50_000);
+  assert.equal(needsCostCompaction(49_999, 0, 1, 200_000, 200_000, options), false);
+  assert.equal(needsCostCompaction(50_000, 0, 1, 200_000, 200_000, options), true);
+  assert.equal(needsCostCompaction(50_000, 1, 1, 200_000, 200_000, options), false, "a same-model effort change is not a model hop");
+  assert.equal(needsCostCompaction(50_000, 1, 0, 200_000, 200_000, options), false, "a downswitch needs no cost compaction");
+});
+
+test("formatContext preserves the late task and tool output but not inline base64", () => {
+  const lateTask = `Implement the transactional outbox. ${"Detail. ".repeat(350)}END_OF_LATE_TASK`;
+  const toolOutput = `tool-start ${"result ".repeat(400)} END_OF_TOOL_OUTPUT`;
+  const messages: ContextMessage[] = [
+    { id: "m1", type: "user", text: "Hello", time: { created: 1 } },
+    {
+      id: "m2",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "test", id: "tiny", variant: "low" },
+      time: { created: 2 },
+      content: [{ type: "tool", id: "call1", name: "read", time: { created: 3 }, state: { status: "completed", input: { path: "a.ts" }, content: [{ type: "text", text: toolOutput }] } }],
+    },
+    {
+      id: "m3",
+      type: "user",
+      text: lateTask,
+      time: { created: 4 },
+      files: [{ data: "DO_NOT_SEND_BASE64", mime: "image/png", source: { type: "inline" }, name: "requirements.png" }],
+    },
+    {
+      id: "m4",
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: lateTask,
+      native: { messages: [{ role: "user", content: "native replacement marker" }] },
+      time: { created: 5 },
+    },
+  ];
+  const text = formatContext(messages);
+  assert.ok(text.indexOf("Hello") < text.indexOf("END_OF_LATE_TASK"), "message order survives");
+  assert.match(text, /END_OF_TOOL_OUTPUT/);
+  assert.match(text, /END_OF_LATE_TASK/);
+  assert.match(text, /requirements\.png, image\/png/);
+  assert.doesNotMatch(text, /DO_NOT_SEND_BASE64/);
+  assert.match(text, /Provider-native replacement data \(JSON, not ordinary dialogue\)/);
+  assert.match(text, /native replacement marker/);
+  assert.equal(fingerprint(messages[0]), fingerprint(messages[0]));
+  assert.notEqual(fingerprint(messages[0]), fingerprint(messages[2]));
 });

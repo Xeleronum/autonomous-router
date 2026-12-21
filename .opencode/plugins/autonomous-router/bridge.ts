@@ -23,6 +23,14 @@ const ModelRow = Schema.Struct({
   note: Schema.optional(Schema.String),
 });
 
+const DispatcherReply = Schema.toStandardSchemaV1(
+  Schema.Struct({
+    text: Schema.String,
+    current: Schema.String,
+    choices: Schema.Array(Schema.Struct({ ref: Schema.String, label: Schema.String })),
+  }),
+);
+
 export const ROUTER_RPC = Rpc.define({
   id: "autonomous-router",
   methods: {
@@ -30,6 +38,11 @@ export const ROUTER_RPC = Rpc.define({
       // The full report, the same text the router_control tool answers with.
       input: Schema.toStandardSchemaV1(Schema.Struct({ sessionID: Schema.optional(Schema.String) })),
       output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String })),
+    },
+    reload: {
+      // Re-read the project options in the server process, without reloading the whole location.
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String, ok: Schema.Boolean })),
     },
     line: {
       // The compact one-line form for the status slots of the TUI; `paused` labels the menu's
@@ -45,16 +58,20 @@ export const ROUTER_RPC = Rpc.define({
       input: Schema.toStandardSchemaV1(Schema.Struct({})),
       output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String })),
     },
+    auto: {
+      // Engage the active session on its current model, then ask for an immediate route.
+      input: Schema.toStandardSchemaV1(Schema.Struct({ sessionID: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String, switched: Schema.Boolean, ok: Schema.Boolean })),
+    },
     dispatcher: {
       // Without `ref` — the current choice with the picker's options; with it — the change itself.
       input: Schema.toStandardSchemaV1(Schema.Struct({ ref: Schema.optional(Schema.String) })),
-      output: Schema.toStandardSchemaV1(
-        Schema.Struct({
-          text: Schema.String,
-          current: Schema.String,
-          choices: Schema.Array(Schema.Struct({ ref: Schema.String, label: Schema.String })),
-        }),
-      ),
+      output: DispatcherReply,
+    },
+    dispatcherReset: {
+      // Lift the per-project override explicitly; the configured default stands again.
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: DispatcherReply,
     },
     models: {
       // The manager's two columns: the active ladder and the models switched off. Both lists come cheap
@@ -89,7 +106,7 @@ export const ROUTER_RPC = Rpc.define({
       schema: Schema.toStandardSchemaV1(
         Schema.Struct({
           at: Schema.Number,
-          kind: Schema.Literals(["pause", "resume", "switch", "cool", "dispatcher", "models"]),
+          kind: Schema.Literals(["pause", "resume", "switch", "cool", "dispatcher", "models", "reload"]),
           text: Schema.optional(Schema.String),
           sessionID: Schema.optional(Schema.String),
         }),

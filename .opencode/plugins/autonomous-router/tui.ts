@@ -11,6 +11,28 @@ import { createSignal } from "solid-js";
 import { ROUTER_RPC } from "./bridge.ts";
 import type { BoxRenderable, RGBA } from "@opentui/core";
 
+type RouterCommand =
+  | { action: "menu" | "models" | "modelsReset" | "status" | "pause" | "resume" | "auto" | "dispatcher" | "dispatcherReset" | "reload" }
+  | { action: "setDispatcher"; ref: string };
+
+/** Parse slash-command arguments without changing the case of a model reference. */
+export function parseRouterCommand(input: string | undefined): RouterCommand {
+  const arg = (input ?? "").trim();
+  const command = arg.toLowerCase().replace(/\s+/g, " ");
+  if (command === "models") return { action: "models" };
+  if (command === "models reset") return { action: "modelsReset" };
+  if (command === "reload") return { action: "reload" };
+  if (command === "status") return { action: "status" };
+  if (command === "pause") return { action: "pause" };
+  if (command === "resume") return { action: "resume" };
+  if (command === "auto") return { action: "auto" };
+  if (command === "dispatcher") return { action: "dispatcher" };
+  if (command === "dispatcher reset") return { action: "dispatcherReset" };
+  const dispatcher = /^dispatcher\s+(.+)$/i.exec(arg);
+  if (dispatcher) return { action: "setDispatcher", ref: dispatcher[1].trim() };
+  return { action: "menu" };
+}
+
 export default Plugin.define({
   id: "autonomous-router",
   async setup(ctx) {
@@ -22,7 +44,9 @@ export default Plugin.define({
     // are cached; a fresh value re-claims the slot it belongs to.
     const lines = new Map<string, string>();
     const fetching = new Set<string>();
+    const pending = new Set<string>();
     const lastAttempt = new Map<string, number>();
+    let disposed = false;
     let disposeHome: (() => void) | undefined;
     let disposePrompt: (() => void) | undefined;
 
@@ -43,24 +67,34 @@ export default Plugin.define({
     };
 
     const refreshLine = (sessionID: string | undefined, force = false): void => {
+      if (disposed) return;
       const key = sessionID ?? "";
       const now = Date.now();
       // The render path asks often; one attempt per second per key is enough for it. Events force.
       if (!force && now - (lastAttempt.get(key) ?? 0) < 1000) return;
-      if (fetching.has(key)) return;
+      if (fetching.has(key)) {
+        // A forced change must not disappear behind the request already in flight. Coalesce any number
+        // of changes into one fresh read after it finishes.
+        if (force) pending.add(key);
+        return;
+      }
       fetching.add(key);
       lastAttempt.set(key, now);
       void router
         .line(sessionID ? { sessionID } : {}, rpcOptions)
         .then(({ text }) => {
-          if (lines.get(key) === text) return;
+          if (disposed || lines.get(key) === text) return;
           lines.set(key, text);
           if (key === "") reclaimHome();
           else reclaimPrompt();
         })
         // The server part may be absent or still starting: the stale line stays until the next nudge.
         .catch(() => undefined)
-        .finally(() => fetching.delete(key));
+        .finally(() => {
+          fetching.delete(key);
+          if (disposed || !pending.delete(key)) return;
+          refreshLine(key === "" ? undefined : key, true);
+        });
     };
 
     // Every change the server part publishes: the lines refresh, and the kinds a human should see
@@ -86,14 +120,42 @@ export default Plugin.define({
         fail(action);
       }
     };
+    const activeSessionID = (): string | undefined => {
+      const tab = ctx.ui.tabs.list().find((item) => item.active);
+      if (tab) return tab.sessionID;
+      const route = ctx.ui.router.current();
+      return route.type === "session" ? route.sessionID : undefined;
+    };
+    const runAuto = async (): Promise<void> => {
+      const sessionID = activeSessionID();
+      if (!sessionID) {
+        ctx.ui.toast.show({ message: "Open a session before calling /router auto.", variant: "error" });
+        return;
+      }
+      try {
+        const reply = await router.auto({ sessionID }, rpcOptions);
+        // A real switch already carries its own changed-event toast; do not show the same fact twice.
+        if (!reply.switched) ctx.ui.toast.show({ message: reply.text, variant: reply.ok ? "success" : "error" });
+      } catch {
+        fail("auto");
+      }
+    };
     const showStatus = async (): Promise<void> => {
       try {
         // The dialog is the human view: the session of the active tab, if any, and the project around it.
-        const sessionID = ctx.ui.tabs.list().find((tab) => tab.active)?.sessionID;
+        const sessionID = activeSessionID();
         const { text } = await router.status(sessionID ? { sessionID } : {}, rpcOptions);
         await ctx.ui.dialog.alert({ title: "autonomous-router", message: text.replace(/^autonomous-router /, "") });
       } catch {
         fail("status");
+      }
+    };
+    const reloadRouter = async (): Promise<void> => {
+      try {
+        const reply = await router.reload({}, rpcOptions);
+        ctx.ui.toast.show({ message: reply.text, variant: reply.ok ? "success" : "error" });
+      } catch {
+        fail("reload");
       }
     };
     // The /router menu: the actions instead of typed arguments. The pause/resume item is labeled by
@@ -115,17 +177,20 @@ export default Plugin.define({
       } catch {
         // The state is only a label; the actions speak for themselves.
       }
-      const picked = await ctx.ui.dialog.select<"models" | "status" | "pause" | "resume" | "dispatcher">({
+      const picked = await ctx.ui.dialog.select<"models" | "status" | "pause" | "resume" | "auto" | "dispatcher">({
         title: "Router",
         placeholder: "What to do with the steering",
         options: [
           { title: "Models", value: "models", description: "switch them on and off, reorder the priority" },
+          { title: "Status", value: "status", description: "show the router's current state" },
+          { title: "Auto-route this session", value: "auto", description: "engage automatic routing and ask the dispatcher now" },
           { title: paused ? "Resume steering" : "Pause steering", value: paused ? "resume" : "pause" },
           { title: "Choose the dispatcher", value: "dispatcher", description: "the model that evaluates the task and ranks the ladder" },
         ],
       });
       if (picked === "models") return manageModels();
       if (picked === "status") return showStatus();
+      if (picked === "auto") return runAuto();
       if (picked === "pause" || picked === "resume") return toggle(picked);
       if (picked === "dispatcher") return chooseDispatcher();
     };
@@ -135,6 +200,14 @@ export default Plugin.define({
         ctx.ui.toast.show({ message: applied.text });
       } catch {
         fail("dispatcher");
+      }
+    };
+    const resetDispatcher = async (): Promise<void> => {
+      try {
+        const reply = await router.dispatcherReset({}, rpcOptions);
+        ctx.ui.toast.show({ message: reply.text });
+      } catch {
+        fail("dispatcher reset");
       }
     };
     // The dispatcher picker: the choices come from the server part (the two auto picks plus every
@@ -163,11 +236,16 @@ export default Plugin.define({
     // of an earlier version are other letters on a Russian layout.
     const manageModels = async (): Promise<void> => {
       type Row = { ref: string; name: string; provider: string; price: string; context: number; efforts: readonly string[]; cooling?: number; note?: string };
-      const [view, setView] = createSignal<{ active: readonly Row[]; inactive: readonly Row[] }>({ active: [], inactive: [] });
+      const [view, setView] = createSignal<{ active: readonly Row[]; inactive: readonly Row[]; customized: boolean }>({ active: [], inactive: [], customized: false });
+      const [loadState, setLoadState] = createSignal<"loading" | "ready" | "error">("loading");
       const [cursor, setCursor] = createSignal<string>();
       const shown = (): Row[] => [...view().active].reverse().concat([...view().inactive].reverse());
-      const current = (): Row | undefined => shown().find((row) => row.ref === cursor()) ?? shown()[0];
+      const current = (): Row | undefined => {
+        if (loadState() !== "ready") return undefined;
+        return shown().find((row) => row.ref === cursor()) ?? shown()[0];
+      };
       const step = (delta: number): void => {
+        if (loadState() !== "ready") return;
         const rows = shown();
         if (rows.length === 0) return;
         // Without a cursor yet the first row is the one under the eye: a step starts from there.
@@ -175,12 +253,20 @@ export default Plugin.define({
         setCursor(rows[(at + delta + rows.length) % rows.length].ref);
       };
       const refresh = async (): Promise<void> => {
-        const fresh = await router.models({}, rpcOptions);
-        setView({ active: fresh.active, inactive: fresh.inactive });
-      };
-      const act = async (call: () => Promise<unknown>): Promise<void> => {
         try {
-          await call();
+          const fresh = await router.models({}, rpcOptions);
+          setView({ active: fresh.active, inactive: fresh.inactive, customized: fresh.customized });
+          setLoadState("ready");
+        } catch (error) {
+          setLoadState("error");
+          throw error;
+        }
+      };
+      const act = async (call: () => Promise<{ text: string }>): Promise<void> => {
+        try {
+          const reply = await call();
+          // A resolved RPC always has something to report, including a move stopped at an end.
+          ctx.ui.toast.show({ message: reply.text });
           await refresh();
         } catch {
           fail("models");
@@ -195,8 +281,15 @@ export default Plugin.define({
         }
         if (what === "down") return step(1);
         if (what === "up") return step(-1);
+        if (what === "reset") {
+          // Reset is a property of the whole override, not of the model under the cursor.
+          if (view().customized) void act(() => router.modelsReset({}, rpcOptions));
+          return;
+        }
         const row = current();
         if (!row) return;
+        // `current` falls back to the visible first row; make that row the real cursor before it moves.
+        setCursor(row.ref);
         if (what === "toggle") void act(() => router.modelToggle({ ref: row.ref }, rpcOptions));
         // The display is the ladder turned upside down, so its ends keep their names; a switched-off model has
         // no place to move to.
@@ -256,6 +349,17 @@ export default Plugin.define({
           `${row.ref} · context ${row.context >= 1_000_000 ? `${Math.round(row.context / 100_000) / 10}M` : `${Math.round(row.context / 1000)}K`} · ${
             row.efforts.length > 0 ? `effort ${row.efforts.join("/")}` : "fixed effort"
           } · ${row.price}${row.cooling ? ` · cooling ${row.cooling} min` : ""}`;
+        const state = loadState();
+        const content =
+          state === "ready"
+            ? jsx("box", { style: { flexDirection: "row", gap: 2, height: rows + 2 }, children: [column("active"), column("inactive")] })
+            : jsx("box", {
+                style: { flexDirection: "column", height: rows + 2 },
+                children: [
+                  text(state === "loading" ? "Loading models…" : "Could not load models.", { fg: muted }),
+                  text(state === "loading" ? "The router is reading its catalog." : "Close and reopen the manager to retry.", { fg: muted }),
+                ],
+              });
         return jsx("box", {
           // Focusable and focused: that is what lets return reach the layer under the dialog.
           ref: (el: BoxRenderable) => {
@@ -277,13 +381,13 @@ export default Plugin.define({
             }),
             text("The strongest at the top; the router starts at the cheap end.", { fg: muted }),
             text(" "),
-            jsx("box", { style: { flexDirection: "row", gap: 2, height: rows + 2 }, children: [column("active"), column("inactive")] }),
+            content,
             text(" "),
             text(here ? facts(here) : "", { fg: muted }),
             // The user's own note on the model, when there is one: the catalog carries no descriptions, and
             // the router invents none.
             text(here?.note ?? "", { fg: muted }),
-            text("tab/shift+tab move · enter/space on/off · - cheaper · = stronger · esc close", { fg: muted }),
+            text(`tab/shift+tab move · enter/space on/off · - cheaper · = stronger${view().customized ? " · 0 reset override" : ""} · esc close`, { fg: muted }),
           ],
         });
       };
@@ -296,7 +400,7 @@ export default Plugin.define({
     // The manager's keys: its layer answers only while its dialog is open; the actions are the closures
     // manageModels installs when it opens. Every key here is the same on a Russian and an English layout.
     let modelsOpen = false;
-    let modelsAction: ((what: "up" | "down" | "toggle" | "stronger" | "cheaper" | "close") => void) | undefined;
+    let modelsAction: ((what: "up" | "down" | "toggle" | "stronger" | "cheaper" | "reset" | "close") => void) | undefined;
     ctx.keymap.layer(() => ({
       mode: "global",
       enabled: () => modelsOpen,
@@ -306,6 +410,7 @@ export default Plugin.define({
         { id: "router.models.toggleEnter", bind: "return", run: () => void modelsAction?.("toggle") },
         { id: "router.models.stronger", bind: "=", run: () => void modelsAction?.("stronger") },
         { id: "router.models.cheaper", bind: "-", run: () => void modelsAction?.("cheaper") },
+        { id: "router.models.reset", bind: "0", run: () => modelsAction?.("reset") },
         { id: "router.models.toggle", bind: "space", run: () => void modelsAction?.("toggle") },
         { id: "router.models.close", bind: "escape", run: () => modelsAction?.("close") },
       ],
@@ -318,25 +423,28 @@ export default Plugin.define({
       commands: [
         { id: "router.pause", title: "Router: pause steering", group: "Router", palette: true, bind: false, run: () => toggle("pause") },
         { id: "router.resume", title: "Router: resume steering", group: "Router", palette: true, bind: false, run: () => toggle("resume") },
+        { id: "router.auto", title: "Router: auto-route this session", group: "Router", palette: true, bind: false, run: () => runAuto() },
         { id: "router.dispatcher", title: "Router: choose the dispatcher", group: "Router", palette: true, bind: false, run: () => chooseDispatcher() },
         {
           id: "router",
           title: "Router: open the menu",
-          description: "Models, pause or resume the steering, choose the dispatcher.",
+          description: "Models, status, auto-route this session, pause or resume the steering, choose the dispatcher.",
           group: "Router",
           palette: true,
           bind: false,
           slash: { name: "router", arguments: true },
           run: (input) => {
             // The menu is the main path; the typed arguments stay for the hands-on habit.
-            const arg = (input ?? "").trim().toLowerCase();
-            if (arg === "models") return manageModels();
-            if (arg === "models reset") return resetModels();
-            if (arg === "status") return showStatus();
-            if (arg === "pause") return toggle("pause");
-            if (arg === "resume") return toggle("resume");
-            if (arg === "dispatcher") return chooseDispatcher();
-            if (arg.startsWith("dispatcher ")) return applyDispatcher(arg.slice("dispatcher ".length).trim());
+            const command = parseRouterCommand(input);
+            if (command.action === "models") return manageModels();
+            if (command.action === "modelsReset") return resetModels();
+            if (command.action === "reload") return reloadRouter();
+            if (command.action === "status") return showStatus();
+            if (command.action === "pause" || command.action === "resume") return toggle(command.action);
+            if (command.action === "auto") return runAuto();
+            if (command.action === "dispatcher") return chooseDispatcher();
+            if (command.action === "dispatcherReset") return resetDispatcher();
+            if (command.action === "setDispatcher") return applyDispatcher(command.ref);
             return showMenu();
           },
         },
@@ -354,6 +462,8 @@ export default Plugin.define({
     }, 2000);
 
     return async () => {
+      disposed = true;
+      pending.clear();
       clearInterval(retry);
       offChanged();
       disposeHome?.();

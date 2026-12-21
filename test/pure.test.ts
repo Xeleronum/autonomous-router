@@ -175,6 +175,23 @@ test("stepPosition preserves an exact variant across models when possible", () =
   assert.equal(fallback?.rung?.id, "high", "otherwise the nearest existing rung decides");
 });
 
+test("stepPosition uses the scale position of an applied variant missing from the fresh catalog", () => {
+  const ladder = buildCatalog(
+    [
+      model({ id: "one", input: 1, output: 2, variants: ["low", "high"] }),
+      model({ id: "two", input: 2, output: 4, variants: ["low", "high", "max"] }),
+    ],
+    noConfig,
+  ).ladder;
+  const vanished = { index: 0, rung: { id: "max", level: "high" as const }, level: "high" as const };
+  const up = stepPosition(ladder, vanished, "up", 0).moved;
+  assert.equal(up?.index, 1);
+  assert.equal(up?.rung?.id, "max", "the exact id survives on the neighbor that still lists it");
+  const down = stepPosition(ladder, vanished, "down", 0).moved;
+  assert.equal(down?.index, 0);
+  assert.equal(down?.rung?.id, "high", "down uses the nearest lower rung still listed on the current model");
+});
+
 test("stepPosition skips a neighbor whose window is too narrow", () => {
   const catalog = buildCatalog(paid, noConfig);
   const ladder = catalog.ladder;

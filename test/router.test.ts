@@ -1068,6 +1068,30 @@ test("an exact max survives a reload without another switch", async () => {
   }
 });
 
+test("a vanished source variant still hops to the same exact variant on the neighbor", async () => {
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid", "test/big"], cooldownMs: 0 },
+    generate: scripted('{"model":1,"level":"high","variant":"max"}'),
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Audit the parser");
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "max" });
+    const mid = harness.models.find((model) => model.id === "mid");
+    assert.ok(mid);
+    mid.variants = ["low", "high"];
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    await handlers.reload({});
+    assert.match(await harness.callTool("adjust_cognition", { direction: "up", reason: "need the stronger model" }, "s1"), /Switched/);
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "big", variant: "max" });
+  } finally {
+    const mid = harness.models.find((model) => model.id === "mid");
+    if (mid) mid.variants = ["low", "high", "max"];
+    await cleanup();
+  }
+});
+
 test("a model that left the catalog is repaired at the next message", async () => {
   const { harness, cleanup } = await world();
   try {
@@ -1135,6 +1159,25 @@ test("a memory under its limit keeps every record", async () => {
     }
     const keys = [...harness.storage.keys()].filter((key) => key.startsWith("memory:")).sort();
     assert.deepEqual(keys, ["memory:s1", "memory:s2"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("memory pruning reads every storage page", async () => {
+  const { harness, cleanup } = await world({ options: { memoryLimit: 20_001, llmDispatcher: false } });
+  try {
+    for (let index = 0; index < 20_001; index += 1) seedRecord(harness, `old-${String(index).padStart(5, "0")}`, { updatedAt: index + 1 });
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Fix the bug");
+    harness.emit("session.execution.started", { sessionID: "s1" });
+    harness.emit("session.execution.succeeded", { sessionID: "s1" });
+    await harness.settle();
+    const keys = [...harness.storage.keys()].filter((key) => key.startsWith("memory:"));
+    assert.equal(keys.length, 20_001, "the limit still applies beyond twenty 1000-record pages");
+    assert.equal(harness.storage.has("memory:old-00000"), false, "the oldest record is pruned");
+    assert.equal(harness.storage.has("memory:old-00001"), true);
+    assert.equal(harness.storage.has("memory:s1"), true);
   } finally {
     await cleanup();
   }
@@ -2102,6 +2145,11 @@ test("pause and resume are idempotent", async () => {
     assert.match(await harness.callTool("router_control", { action: "pause" }, "x"), /already paused since \d\d:\d\d/);
     assert.match(await harness.callTool("router_control", { action: "resume" }, "x"), /The router resumes/);
     assert.match(await harness.callTool("router_control", { action: "resume" }, "x"), /already running/);
+    assert.deepEqual(
+      harness.rpcEmitted.filter((item) => item.data.kind === "pause" || item.data.kind === "resume").map((item) => item.data.kind),
+      ["pause", "pause", "resume", "resume"],
+      "an idempotent rpc also gets visible feedback instead of waiting for a change that never happened",
+    );
   } finally {
     await cleanup();
   }
@@ -2258,6 +2306,7 @@ test("the rpc reload applies the project file transactionally and keeps tool reg
       control: false,
     });
     const reply = await handlers.reload({});
+    assert.equal(reply.ok, true);
     assert.match(reply.text, /Options reloaded\./);
     assert.match(reply.text, /control require a full plugin reload/);
     assert.equal(harness.tools.has("router_control"), true, "the cacheable tool prefix does not change in place");
@@ -2271,10 +2320,28 @@ test("the rpc reload applies the project file transactionally and keeps tool reg
 
     await writeProjectOptions(harness, "{not json");
     const failed = await handlers.reload({});
+    assert.equal(failed.ok, false);
     assert.match(failed.text, /Options reload failed:.*previous options stand/);
     harness.addSession({ id: "s2" });
     await harness.firePrompt("s2", "Continue");
     assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "high" }, "malformed JSON keeps the last known good options");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("reload reports a catalog refresh failure and publishes the reload outcome", async () => {
+  const { harness, cleanup } = await world({ options: { llmDispatcher: false } });
+  try {
+    const handlers = harness.rpcs.get("autonomous-router")?.handlers;
+    assert.ok(handlers);
+    harness.failNextModelList = true;
+    const reply = await handlers.reload({});
+    assert.equal(reply.ok, false);
+    assert.match(reply.text, /Options reloaded\..*catalog refresh failed: catalog unavailable/);
+    const event = harness.rpcEmitted.at(-1);
+    assert.equal(event?.data.kind, "reload");
+    assert.equal(event?.data.text, reply.text);
   } finally {
     await cleanup();
   }
@@ -3199,6 +3266,61 @@ test("a failed current compaction switches directly, while a failed target compa
     assert.match(target.harness.rpcEmitted.map((event) => event.data.text).join("\n"), /Restored test\/tiny#low/);
   } finally {
     await target.cleanup();
+  }
+});
+
+test("a target compaction rollback preserves the exact source variant", async () => {
+  const { harness, cleanup } = await world({
+    options: { ladder: ["test/tiny", "test/mid", "test/big"], cooldownMs: 0 },
+    generate: scripted(
+      '{"model":1,"level":"high","variant":"max"}',
+      '{"brief":"Heavy target","model":2,"level":"high","variant":"max","compact":"target"}',
+    ),
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Start at exact max");
+    harness.setContext("s1", [heavyContext()]);
+    harness.emit("session.execution.started", { sessionID: "s1" });
+    harness.emit("session.execution.succeeded", { sessionID: "s1" });
+    await harness.settle();
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "big", variant: "max" });
+    harness.emit("session.compaction.failed", { sessionID: "s1", reason: "manual", inputID: "c1", error: { message: "summary failed" } });
+    await harness.settle();
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "mid", variant: "max" });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a failed-first current compaction performs exactly one direct fallback", async () => {
+  const { harness, cleanup } = await world({
+    options: { cooldownMs: 0 },
+    generate: scripted('{"model":0,"level":"low"}', '{"brief":"Heavy current","model":2,"level":"high","compact":"current"}'),
+  });
+  try {
+    harness.addSession({ id: "s1" });
+    await harness.firePrompt("s1", "Start cheap");
+    harness.setContext("s1", [heavyContext()]);
+    harness.emit("session.execution.started", { sessionID: "s1" });
+    harness.emit("session.execution.succeeded", { sessionID: "s1" });
+    await harness.settle();
+    assert.equal(harness.compacted.length, 1);
+
+    harness.emit("session.execution.started", { sessionID: "s1" });
+    harness.emit("session.compaction.started", { sessionID: "s1", reason: "manual", inputID: "c1" });
+    harness.emit("session.compaction.failed", { sessionID: "s1", reason: "manual", inputID: "c1", error: { message: "summary failed" } });
+    await harness.settle();
+    assert.deepEqual(harness.switched.at(-1)?.model, { providerID: "test", id: "big", variant: "high" });
+    assert.match(harness.rpcEmitted.map((event) => event.data.text).join("\n"), /Switched directly with the full context/);
+    const switches = harness.switched.length;
+    const calls = harness.generateCalls.length;
+    harness.emit("session.execution.failed", { sessionID: "s1", error: { message: "summary failed" } });
+    await harness.settle();
+    assert.equal(harness.switched.length, switches, "the accounting terminal cannot repeat the fallback");
+    assert.equal(harness.generateCalls.length, calls, "the compaction terminal opens no new route");
+  } finally {
+    await cleanup();
   }
 });
 

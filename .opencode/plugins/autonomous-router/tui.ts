@@ -153,7 +153,7 @@ export default Plugin.define({
     const reloadRouter = async (): Promise<void> => {
       try {
         const reply = await router.reload({}, rpcOptions);
-        ctx.ui.toast.show({ message: reply.text, variant: reply.text.startsWith("Options reloaded") ? "success" : "error" });
+        ctx.ui.toast.show({ message: reply.text, variant: reply.ok ? "success" : "error" });
       } catch {
         fail("reload");
       }
@@ -236,7 +236,7 @@ export default Plugin.define({
     // of an earlier version are other letters on a Russian layout.
     const manageModels = async (): Promise<void> => {
       type Row = { ref: string; name: string; provider: string; price: string; context: number; efforts: readonly string[]; cooling?: number; note?: string };
-      const [view, setView] = createSignal<{ active: readonly Row[]; inactive: readonly Row[] }>({ active: [], inactive: [] });
+      const [view, setView] = createSignal<{ active: readonly Row[]; inactive: readonly Row[]; customized: boolean }>({ active: [], inactive: [], customized: false });
       const [loadState, setLoadState] = createSignal<"loading" | "ready" | "error">("loading");
       const [cursor, setCursor] = createSignal<string>();
       const shown = (): Row[] => [...view().active].reverse().concat([...view().inactive].reverse());
@@ -255,7 +255,7 @@ export default Plugin.define({
       const refresh = async (): Promise<void> => {
         try {
           const fresh = await router.models({}, rpcOptions);
-          setView({ active: fresh.active, inactive: fresh.inactive });
+          setView({ active: fresh.active, inactive: fresh.inactive, customized: fresh.customized });
           setLoadState("ready");
         } catch (error) {
           setLoadState("error");
@@ -281,6 +281,11 @@ export default Plugin.define({
         }
         if (what === "down") return step(1);
         if (what === "up") return step(-1);
+        if (what === "reset") {
+          // Reset is a property of the whole override, not of the model under the cursor.
+          if (view().customized) void act(() => router.modelsReset({}, rpcOptions));
+          return;
+        }
         const row = current();
         if (!row) return;
         // `current` falls back to the visible first row; make that row the real cursor before it moves.
@@ -382,7 +387,7 @@ export default Plugin.define({
             // The user's own note on the model, when there is one: the catalog carries no descriptions, and
             // the router invents none.
             text(here?.note ?? "", { fg: muted }),
-            text("tab/shift+tab move · enter/space on/off · - cheaper · = stronger · esc close", { fg: muted }),
+            text(`tab/shift+tab move · enter/space on/off · - cheaper · = stronger${view().customized ? " · 0 reset override" : ""} · esc close`, { fg: muted }),
           ],
         });
       };
@@ -395,7 +400,7 @@ export default Plugin.define({
     // The manager's keys: its layer answers only while its dialog is open; the actions are the closures
     // manageModels installs when it opens. Every key here is the same on a Russian and an English layout.
     let modelsOpen = false;
-    let modelsAction: ((what: "up" | "down" | "toggle" | "stronger" | "cheaper" | "close") => void) | undefined;
+    let modelsAction: ((what: "up" | "down" | "toggle" | "stronger" | "cheaper" | "reset" | "close") => void) | undefined;
     ctx.keymap.layer(() => ({
       mode: "global",
       enabled: () => modelsOpen,
@@ -405,6 +410,7 @@ export default Plugin.define({
         { id: "router.models.toggleEnter", bind: "return", run: () => void modelsAction?.("toggle") },
         { id: "router.models.stronger", bind: "=", run: () => void modelsAction?.("stronger") },
         { id: "router.models.cheaper", bind: "-", run: () => void modelsAction?.("cheaper") },
+        { id: "router.models.reset", bind: "0", run: () => modelsAction?.("reset") },
         { id: "router.models.toggle", bind: "space", run: () => void modelsAction?.("toggle") },
         { id: "router.models.close", bind: "escape", run: () => modelsAction?.("close") },
       ],

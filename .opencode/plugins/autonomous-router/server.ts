@@ -191,6 +191,11 @@ interface AutoResult {
   ok: boolean;
 }
 
+interface ReloadResult {
+  text: string;
+  ok: boolean;
+}
+
 interface DispatcherModel {
   providerID: string;
   id: string;
@@ -454,9 +459,16 @@ function positionOf(ladder: readonly Entry[], index: number, level: Level, varia
 // fails as surely as a narrow window, so it is stepped past, reason "media".
 function stepPosition(ladder: readonly Entry[], current: Position, direction: Direction, contextTokens: number, blocked: ReadonlySet<string> = new Set(), needs: ReadonlySet<string> = new Set()): Step {
   const rungs = ladder[current.index].rungs;
-  const at = current.rung ? rungs.indexOf(current.rung) : -1;
-  const adjacent = direction === "up" ? at + 1 : at - 1;
-  if (at >= 0 && adjacent >= 0 && adjacent < rungs.length) {
+  const currentRung = current.rung;
+  const at = currentRung ? rungs.findIndex((rung) => rung.id === currentRung.id) : -1;
+  let adjacent = direction === "up" ? at + 1 : at - 1;
+  if (currentRung && at < 0) {
+    // The host may have removed the applied variant from this model's fresh catalog entry. Its known scale
+    // position still decides the next existing rung, and the exact id remains available for a model hop.
+    const rank = VARIANT_RANK[currentRung.id];
+    adjacent = direction === "up" ? rungs.findIndex((rung) => VARIANT_RANK[rung.id] > rank) : rungs.findLastIndex((rung) => VARIANT_RANK[rung.id] < rank);
+  }
+  if (currentRung && adjacent >= 0 && adjacent < rungs.length) {
     const rung = rungs[adjacent];
     return { moved: { index: current.index, rung, level: rung.level } };
   }
@@ -481,7 +493,7 @@ function stepPosition(ladder: readonly Entry[], current: Position, direction: Di
       continue;
     }
     // Keep an exact id across a model hop when possible (max -> max), else map its abstract level.
-    const currentVariant = current.rung?.id;
+    const currentVariant = currentRung?.id;
     const rung = (currentVariant === undefined ? undefined : entry.rungs.find((rung) => rung.id === currentVariant)) ?? nearestRung(entry, current.level);
     return { moved: { index, rung, level: rung?.level ?? current.level } };
   }
@@ -1101,7 +1113,7 @@ export default Plugin.define({
     let optionWarnings = [...normalized.warnings];
     let configGeneration = 0;
     let reloadPending = false;
-    let reloadInFlight: Promise<string> | undefined;
+    let reloadInFlight: Promise<ReloadResult> | undefined;
     const reported = new Set<string>();
     const warnOnce = (key: string, message: string) => {
       if (reported.has(key)) return;
@@ -1137,13 +1149,16 @@ export default Plugin.define({
     // The change notice to the TUI parts, published over the rpc bridge. Nothing is registered at this
     // point of the setup, so it starts as a no-op and takes the real publisher once the bridge is in.
     let emitChanged: (kind: "pause" | "resume" | "switch" | "cool" | "dispatcher" | "models" | "reload", extra?: { text?: string; sessionID?: string }) => void = () => undefined;
-    // The one reply both the router_control tool and the rpc bridge answer with; it also carries the
-    // change notice to the TUI parts, which toast it.
+    // The one reply both the router_control tool and the rpc bridge answer with; the TUI also toasts
+    // the event. Idempotent calls publish too: their caller is waiting for feedback, not for a state change.
     const setPausedReply = async (wanted: boolean): Promise<string> => {
-      if (paused === wanted)
-        return wanted
+      if (paused === wanted) {
+        const reply = wanted
           ? `The router is already paused${pausedAt > 0 ? ` since ${clock(pausedAt)}` : ""}; nothing changed.`
           : "The router is already running; nothing changed.";
+        emitChanged(wanted ? "pause" : "resume", { text: reply });
+        return reply;
+      }
       const persisted = await setPaused(wanted);
       const reply =
         (wanted
@@ -1529,13 +1544,14 @@ export default Plugin.define({
     const scanMemory = async (): Promise<Array<{ key: string; record: MemoryRecord }>> => {
       const found: Array<{ key: string; record: MemoryRecord }> = [];
       let after: string | undefined;
-      for (let page = 0; page < 20; page += 1) {
+      for (;;) {
         const batch = await ctx.storage.scan({ prefix: MEMORY_PREFIX, limit: 1000, ...(after ? { after } : {}) });
         for (const item of batch.entries) {
           const record = readRecord(item.value);
           if (record) found.push({ key: item.key, record });
         }
         if (batch.next === undefined) break;
+        if (batch.next === after) throw new Error("memory storage pagination did not advance");
         after = batch.next;
       }
       return found;
@@ -1697,7 +1713,9 @@ export default Plugin.define({
             };
           }
         }
-        const step = stepPosition(ladder, { index, rung: ladder[index].rungs.find((rung) => rung.id === variant), level: state.level }, direction, state.contextTokens, coolingKeys(), new Set(state.media));
+        const appliedLevel = variant ? LEVEL_OF_VARIANT[variant] : undefined;
+        const appliedRung = ladder[index].rungs.find((rung) => rung.id === variant) ?? (variant && appliedLevel ? { id: variant, level: appliedLevel } : undefined);
+        const step = stepPosition(ladder, { index, rung: appliedRung, level: state.level }, direction, state.contextTokens, coolingKeys(), new Set(state.media));
         if (!step.moved) {
           if (step.reason === "context") {
             if (direction === "up") return { text: await handoffReply(state), switched: false, atLimit: true };
@@ -2392,7 +2410,9 @@ export default Plugin.define({
         trigger: "compaction",
         why: "current compaction failure fallback",
         respectCooldown: handoff.respectCooldown,
-        allowExecuting: false,
+        // The compaction has failed; its later execution terminal is accounting only. A newer user execution
+        // advances the source revision and still invalidates this fallback before the host switch.
+        allowExecuting: true,
         markCooldown: true,
         countReroute: true,
         warning: `${warning} Switched directly with the full context as requested by the cost-failure policy.`,
@@ -2861,12 +2881,12 @@ export default Plugin.define({
 
     // An explicit, router-scoped reload. The file is parsed before steering is blocked; a bad file changes nothing.
     // Once a valid snapshot is ready, no old dispatcher answer or model switch can cross the configuration commit.
-    const reloadOptions = (): Promise<string> => {
+    const reloadOptions = (): Promise<ReloadResult> => {
       if (reloadInFlight) return reloadInFlight;
-      const task = (async (): Promise<string> => {
+      const task = (async (): Promise<ReloadResult> => {
         try {
           const file = await readOptionsFileResult(ctx.location.directory);
-          if (!file.ok) return `Options reload failed: ${file.error}; the previous options stand.`;
+          if (!file.ok) return { text: `Options reload failed: ${file.error}; the previous options stand.`, ok: false };
           const next = normalizeOptions({ ...file.value, ...ctx.options });
           const postponed = (["tool", "control"] as const).filter((key) => next.options[key] !== options[key]);
           for (const key of postponed) next.options[key] = options[key];
@@ -2903,7 +2923,7 @@ export default Plugin.define({
           }
           const text = `Options reloaded.${paused ? " The catalog will be read after resume." : ""}${postponed.length > 0 ? ` ${postponed.join(" and ")} require a full plugin reload; the current tool set stands.` : ""}${catalogError}`;
           emitChanged("reload", { text });
-          return text;
+          return { text, ok: catalogError === "" };
         } finally {
           reloadPending = false;
         }
@@ -3332,7 +3352,7 @@ export default Plugin.define({
     // one logic with the router_control tool, two doors into it. The change notices start flowing from here.
     const rpcRegistration = await ctx.rpc.register(ROUTER_RPC, {
       status: async ({ sessionID }) => ({ text: await status(sessionID ?? "", true) }),
-      reload: async () => ({ text: await reloadOptions() }),
+      reload: async () => reloadOptions(),
       line: async ({ sessionID }) => ({ text: await line(sessionID ?? ""), paused }),
       pause: async () => ({ text: await setPausedReply(true) }),
       resume: async () => ({ text: await setPausedReply(false) }),

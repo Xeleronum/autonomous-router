@@ -104,6 +104,7 @@ export interface Harness {
   releaseWriteStarted: boolean;
   failNextContext: boolean;
   failNextCompact: boolean;
+  failNextModelList: boolean;
   toolHooks: Map<string, Array<(event: never) => Promise<void> | void>>;
   tools: Map<string, { execute: (input: Record<string, string>, context: { sessionID: string }) => Promise<Record<string, unknown>> }>;
   /** The rpc definitions the plugin registered, by id, with their handlers. */
@@ -167,6 +168,7 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
     contextCalls,
     failNextContext: false,
     failNextCompact: false,
+    failNextModelList: false,
     toolHooks,
     tools,
     rpcs,
@@ -214,6 +216,10 @@ export async function makeHarness(config: HarnessConfig = {}): Promise<Harness> 
         model: {
           list: async () => {
             harness.modelReads += 1;
+            if (harness.failNextModelList) {
+              harness.failNextModelList = false;
+              throw new Error("catalog unavailable");
+            }
             return { location: { directory }, data: models.map(catalogModel) };
           },
         },

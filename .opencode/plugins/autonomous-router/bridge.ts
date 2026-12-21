@@ -42,7 +42,7 @@ export const ROUTER_RPC = Rpc.define({
     reload: {
       // Re-read the project options in the server process, without reloading the whole location.
       input: Schema.toStandardSchemaV1(Schema.Struct({})),
-      output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ text: Schema.String, ok: Schema.Boolean })),
     },
     line: {
       // The compact one-line form for the status slots of the TUI; `paused` labels the menu's

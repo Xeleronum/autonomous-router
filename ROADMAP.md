@@ -10,7 +10,7 @@ The synchronized sequence is **0.1.x audit correctness → 0.2.0 explicit effort
 
 The initial public 0.1.0 release included the model ladder, reasoning-effort levels, an LLM dispatcher, cache-aware switching, media/context/rate-limit handling, compaction handoff, persistent pause and project overrides, observation and memory, RPC/TUI controls, 101 tests, and a basic CI workflow.
 
-A static audit then identified behavior that the original tests did not cover. The audit bugfix and a scoped effort/variant package are now implemented in the working tree, in that order. The coordinated handoff reports 137/137 passing tests, successful typecheck and diff checks, and zero-error scratch compilation on OpenCode 2.4.3 and 2.4.6. No new live smoke has been run for the combined state, so implementation status must not be confused with completion of the live release gate.
+A static audit then identified behavior that the original tests did not cover. The audit bugfix and a scoped effort/variant package are now implemented on the development branch, in that order. The coordinated handoff reports 137/137 passing tests, successful typecheck and diff checks, and zero-error scratch compilation on OpenCode 2.4.3 and 2.4.6. No new live smoke has been run for the combined state, so implementation status must not be confused with completion of the live release gate.
 
 Subsequent releases must demonstrate that routing improves the quality/cost/latency trade-off rather than assuming that it does. Explicit dispatcher effort removes variant uncertainty; it does not measure or prove auxiliary-request savings.
 
@@ -41,7 +41,7 @@ A real corporate integration runs a vendored snapshot through the global `plugin
 
 ## 0.1.x — audit correctness and release confidence · P0
 
-**Status:** the audit bugfix is implemented in the working tree. Automated tests, typecheck, diff checks, and scratch compilation are reported green; the combined live-host smoke gate remains open.
+**Status:** the audit bugfix is implemented on the development branch. Automated tests, typecheck, diff checks, and scratch compilation are reported green; the combined live-host smoke gate remains open.
 
 This is a focused bugfix release. It introduces no new routing options.
 
@@ -93,7 +93,7 @@ This is a focused bugfix release. It introduces no new routing options.
 
 ## 0.2.0 — explicit dispatcher effort and exact variants · P0
 
-**Status:** implemented in the working tree after the audit bugfix. This is a separate minor release because it adds the public `dispatcherLevel` option; it is not part of the no-new-options 0.1.x scope.
+**Status:** implemented on the development branch after the audit bugfix. This is a separate minor release because it adds the public `dispatcherLevel` option; it is not part of the no-new-options 0.1.x scope.
 
 This scoped package removes hidden provider-default effort, such as an implicit `max`, without hardcoding any provider, model, price, or scheduler behavior.
 
